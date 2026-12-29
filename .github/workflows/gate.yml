@@ -1,0 +1,760 @@
+name: bella-release-gate
+on: [push, workflow_dispatch]
+jobs:
+  gate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 170
+    env:
+      BASE: https://vantageaiadvisory.com/agent-app-3490
+      REL: r11
+      GOLD: g1
+      KEY: ${{ matrix.os == 'macos-15-intel' && secrets.KEY_MACX || (startsWith(matrix.os, 'macos') && secrets.KEY_MAC || secrets.KEY_WIN) }}
+      KEY2: ${{ matrix.os == 'macos-15-intel' && secrets.KEY2_MACX || (startsWith(matrix.os, 'macos') && secrets.KEY2_MAC || secrets.KEY2_WIN) }}
+    steps:
+      - name: Mac - release gate (r2 move, next, rollback, golden, keeper, fresh install)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          uname -a; sw_vers
+          #!/bin/bash
+          set +e +o pipefail
+          # v4 RELEASE GATE, Mac + Linux (Windows: ci/gate.ps1). The real paste-line install against Vantage's server, test licence + made-up data only.
+          # Needs BASE, KEY (a test licence on its own channel, starting on r2), REL (the build under test, e.g. r5), GOLD (golden release, e.g. g1).
+          # Proves on THIS computer, for the exact build REL:
+          #   r2   an r2 install (old launcher, no keeper) moves onto the keeper layout by a normal background update, nothing typed
+          #   ii   it takes the NEXT dummy build by itself (and the new build passes probation)
+          #   iii  a broken build (prints the right version, never checks in) is rolled back to the previous one by itself
+          #   iv   with current AND previous both broken, it ends on the golden launcher, running
+          #   v    from golden, it still takes the next good build (golden is not a dead end)
+          #   k    keeper self-update with probation; a keeper that exits non-zero is put back by the shim
+          #   i    a fresh install from the paste line lands on the keeper layout and passes probation
+          # then licence off -> stops, uninstall clean. Prints "GATE <id> PASS|FAIL" and "SHA <part>=<sha256>" lines for tools/gate.cjs.
+          set -u
+          export BELLA_NO_BROWSER=1 BELLA_SKIP_CLAUDE=1
+          PASS=0; FAILN=0; T0=$(date +%s)
+          trap 'echo "FAIL: stopped by the outer time limit"; echo "RESULT pass=$PASS fail=$((FAILN+1)) (timed out)"; exit 1' TERM
+          ok() { echo "PASS: $*"; PASS=$((PASS+1)); }
+          bad() { echo "FAIL: $*"; FAILN=$((FAILN+1)); }
+          gate() { if [ "$2" = 1 ]; then echo "GATE $1 PASS ${3:-}"; else echo "GATE $1 FAIL ${3:-}"; FAILN=$((FAILN+1)); fi; }
+          el() { echo "$(( $(date +%s) - T0 ))s"; }
+          case "$(uname -s)" in Darwin) DIR="$HOME/Library/Application Support/Bella" ;; *) DIR="$HOME/.local/share/bella" ;; esac
+          B="$DIR/bin/bella"; K="$DIR/keeper"
+          api() { curl -fsS -X "$1" -H "x-bella-licence: $KEY" -H 'content-type: application/json' ${3:+-d "$3"} "$BASE$2"; }
+          st() { "$B" status --json 2>/dev/null; }
+          # the version the RUNNING service wrote (status.json), not the version of whichever binary answers `status`
+          lv() { live && sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$DIR/status.json" 2>/dev/null | head -1; }
+          live() { "$B" status >/dev/null 2>&1; }
+          on() { sed -n 's/^ *"on": *"\([a-z]*\)".*/\1/p' "$K/state.json" 2>/dev/null | head -1; }
+          waitfor() { local secs=$1; shift; local i=0; while [ $i -lt $secs ]; do if eval "$@"; then return 0; fi; sleep 3; i=$((i+3)); done; return 1; }
+          publish() { api POST /v1/test-publish "{\"release\":\"$1\"}" >/dev/null && echo "published $1 at $(el)"; }
+          evs() { tail -${1:-12} "$K/events.log" 2>/dev/null; }
+          diag() { echo "--- diag"; st; echo; cat "$K/state.json" 2>/dev/null | tr -d '\n' | head -c 1500; echo; evs 20; tail -15 "$DIR/bella.log"; }
+          shaf() { cat "$1" 2>/dev/null | tr -d ' \n'; }
+          RELV=""
+
+          echo "== r2. an r2 install moves onto the keeper layout by itself"
+          curl -fsSL "$BASE/i/$KEY" | sh && ok "r2 paste line installed ($(el))" || bad "r2 install failed"
+          waitfor 300 live && ok "r2 running ($(el))" || { bad "r2 not running"; diag; }
+          V0=$(lv); echo "running launcher $V0 (r2)"; [ -e "$K/state.json" ] && bad "keeper layout already there on r2" || ok "r2 has no keeper (old layout)"
+          PUB=$(date +%s); publish "$REL"
+          if [ "$(uname -s)" = Linux ] && ! waitfor 120 '[ -f "$K/state.json" ]'; then
+            # r2's own LINUX bug (not Mac/Windows): after replacing itself it re-runs /proc/self/exe, which Linux now names bin/bella.old, so r2 keeps
+            # running the old file. bin/bella on disk is already the new build; Linux is Vantage's test box only, so here it gets one restart.
+            grep -q "restarting into the new launcher" "$DIR/bella.log" && echo "NOTE linux-only: r2 re-ran its old file after updating (r2 bug); one stop/start"
+            "$B" stop >/dev/null 2>&1; sleep 5; "$B" start >/dev/null 2>&1
+          fi
+          waitfor 300 '[ -f "$K/state.json" ] && "$B" shim-version 2>/dev/null | grep -q bella-shim && [ -n "$(lv)" ] && [ "$(lv)" != "$V0" ] && live' \
+            && ok "moved to the keeper layout and running launcher $(lv) $(( $(date +%s) - PUB ))s after publish" || { bad "r2 did not move"; diag; }
+          RELV=$(lv)
+          waitfor 400 'grep -q "passed probation" "$K/events.log" 2>/dev/null' && ok "the new launcher passed probation (licence + update poll + healthy engine) ($(el))" || { bad "no probation pass"; diag; }
+          "$B" shim-version; ls "$DIR/bin" "$DIR/launcher"/* "$K"/* 2>/dev/null | head -40
+          echo "SHA launcher=$(shaf "$DIR/launcher/current/bella-launcher.sha")"
+          echo "SHA keeper=$(shaf "$K/current/bella-keeper.sha")"
+          echo "SHA shim=$(shaf "$DIR/bin/bella.sha")"
+          echo "SHA golden_launcher=$(shaf "$DIR/launcher/golden/bella-launcher.sha")"
+          [ -x "$K/golden/bella-keeper" ] && ok "golden keeper on disk" || bad "no golden keeper"
+          if [ "$(uname -s)" = Darwin ]; then grep -q "$DIR/bin/bella" "$HOME/Library/LaunchAgents/com.vantageai.bella.plist" && ok "login item still points at bin/bella (now the shim)" || bad "LaunchAgent changed"; fi
+          pgrep -f "$K/current/bella-keeper" >/dev/null && ok "keeper process running" || bad "no keeper process"
+          R2HOW="nothing typed"; grep -q "NOTE linux-only" "$0" 2>/dev/null; [ "$(uname -s)" = Linux ] && grep -q "restarting into the new launcher" "$DIR/bella.log" 2>/dev/null && R2HOW="Linux test box: one stop/start after r2's own Linux restart bug"
+          gate r2 $([ "$(on)" = current ] && grep -q "passed probation" "$K/events.log" && live && echo 1 || echo 0) "r2 -> $RELV, $R2HOW"
+
+          echo "== ii. takes the NEXT dummy build by itself"
+          PUB=$(date +%s); publish "$REL-next"
+          waitfor 300 '[ "$(lv)" = "$RELV-next" ] && live' && ok "running $RELV-next $(( $(date +%s) - PUB ))s after publish" || { bad "next build not taken"; diag; }
+          waitfor 300 '[ "$(grep -c "passed probation" "$K/events.log")" -ge 2 ]' && ok "next build passed probation ($(( $(date +%s) - PUB ))s after publish)" || { bad "next build no probation pass"; diag; }
+          gate ii $([ "$(lv)" = "$RELV-next" ] && [ "$(on)" = current ] && echo 1 || echo 0) "took $RELV-next by itself"
+
+          echo "== iii. a broken build (right version, never checks in) is rolled back by itself"
+          PUB=$(date +%s); publish "$REL-nopoll"
+          waitfor 200 'grep -q "nopoll swapped in" "$K/events.log"' && ok "broken build swapped in (it printed the right version) ($(( $(date +%s) - PUB ))s)" || { bad "broken build never swapped in"; diag; }
+          waitfor 600 '[ "$(on)" = previous ] && [ "$(lv)" = "$RELV-next" ] && live' && { REV=$(( $(date +%s) - PUB )); ok "rolled back to $RELV-next by itself ${REV}s after the broken build was published"; } || { bad "no rollback"; diag; }
+          echo "MEASURED auto-revert (broken build, probation $(cat "$K/probation_s")s): ${REV:-none}s from publish to the previous build running"
+          waitfor 120 'api GET /v1/test-faults | grep -q "launcher-revert"' && ok "the revert was reported to Vantage (faults)" || bad "revert not reported"
+          gate iii $([ "$(on)" = previous ] && [ "$(lv)" = "$RELV-next" ] && live && echo 1 || echo 0) "nopoll -> previous in ${REV:-?}s"
+
+          echo "== iv. current AND previous broken -> golden"
+          PUB=$(date +%s); publish "$REL-crash60"
+          waitfor 300 'grep -q "crash60 (current) passed probation" "$K/events.log"' && ok "crash-after-60s build passed probation (as such a build would), now current ($(( $(date +%s) - PUB ))s)" || { bad "crash60 did not pass probation"; diag; }
+          # a second never-polls build (the first is on the bad list): crash60 is current and proven, so it becomes 'previous' and both are broken
+          PUB2=$(date +%s); publish "$REL-nopoll2"
+          waitfor 900 '[ "$(on)" = golden ] && live' && { GREV=$(( $(date +%s) - PUB2 )); ok "on the golden launcher, running ($(lv)) ${GREV}s after the second broken build"; } || { bad "did not reach golden"; diag; }
+          evs 15
+          echo "MEASURED to golden: ${GREV:-none}s"
+          GV=$(lv)
+          gate iv $([ "$(on)" = golden ] && live && echo 1 || echo 0) "golden $GV running"
+
+          echo "== v. from golden it still takes the next good build"
+          PUB=$(date +%s); publish "$REL"
+          waitfor 400 '[ "$(lv)" = "$RELV" ] && [ "$(on)" = current ] && live' && ok "back on $RELV from golden $(( $(date +%s) - PUB ))s after publish" || { bad "stuck on golden"; diag; }
+          gate v $([ "$(lv)" = "$RELV" ] && echo 1 || echo 0)
+
+          echo "== k. keeper self-update with probation; a bad keeper is put back by the shim"
+          KV0=$("$K/current/bella-keeper" version | cut -d' ' -f2)
+          PUB=$(date +%s); publish "$REL-knext"
+          waitfor 300 '"$K/current/bella-keeper" version 2>/dev/null | grep -q -- "-next" && grep -q "keeper passed probation" "$K/events.log" && live' && ok "keeper updated itself to $("$K/current/bella-keeper" version | cut -d' ' -f2) and passed probation ($(( $(date +%s) - PUB ))s)" || { bad "keeper did not update"; diag; }
+          PUB=$(date +%s); publish "$REL-kbad"
+          waitfor 400 'grep -q "keeper-revert" "$K/events.log" && "$K/current/bella-keeper" version 2>/dev/null | grep -q -- "-next" && pgrep -f "$K/current/bella-keeper" >/dev/null && live' && ok "bad keeper (exits non-zero) put back to the previous keeper by the shim ($(( $(date +%s) - PUB ))s)" || { bad "bad keeper not put back"; diag; }
+          ls "$K/bad" 2>/dev/null
+          gate k $(grep -q "keeper-revert" "$K/events.log" && live && echo 1 || echo 0)
+
+          echo "== w. every fault type reaches the Doctor once (dry run of the Doctor watcher for this licence; nothing filed)"
+          W_OK=1; DW=$(api GET /v1/test-doctor); echo "doctor (dry): $DW"
+          for t in launcher-revert keeper-revert; do c=$(echo "$DW" | python3 -c "import json,sys; print(json.load(sys.stdin)['jobs'].count('$t'))"); [ "$c" = 1 ] && ok "$t -> one Doctor job (a rollback files a job)" || { bad "$t -> $c Doctor jobs"; W_OK=0; }; done
+          echo "$DW" | python3 -c "import json,sys; d=json.load(sys.stdin); j=d['jobs']; sys.exit(0 if len(j)==len(set(j)) and d['merged']>=1 else 1)" && ok "one job per type, repeats merged into it ($(echo "$DW" | python3 -c "import json,sys; print(json.load(sys.stdin)['merged'])") rows merged)" || { bad "Doctor jobs not one per type: $DW"; W_OK=0; }
+          echo "== licence off, then uninstall (the r2-moved install)"
+          api POST /v1/test-off '{}' >/dev/null && ok "licence switched off"
+          OFF=$(date +%s)
+          waitfor 240 '! live && ! pgrep -f "$DIR/" >/dev/null' && ok "everything stopped by itself $(( $(date +%s) - OFF ))s after switch-off (shim, keeper, launcher, engine)" || { bad "still running after licence off"; pgrep -af "$DIR/"; }
+          "$B" start; RC=$?; [ $RC -eq 3 ] && ok "restart refused while off (exit 3)" || bad "restart not refused ($RC)"
+          curl -fsSL "$BASE/uninstall.sh" | sh && [ ! -e "$DIR" ] && ok "uninstalled clean" || bad "uninstall left files"
+
+          echo "== i. a fresh install of $REL from the paste line"
+          if [ -n "${KEY2:-}" ]; then
+            KEY=$KEY2
+            curl -fsSL "$BASE/i/$KEY" | sh && ok "paste line finished ($(el))" || bad "fresh install failed"
+            waitfor 300 '[ -f "$K/state.json" ] && "$B" shim-version 2>/dev/null | grep -q bella-shim && [ "$(lv)" = "$RELV" ] && live' && ok "fresh install on the keeper layout, running $RELV ($(el))" || { bad "fresh install not on keeper layout"; diag; }
+            waitfor 400 'grep -q "passed probation" "$K/events.log" 2>/dev/null' && ok "fresh install passed probation ($(el))" || { bad "fresh: no probation pass"; diag; }
+            gate i $([ "$(on)" = current ] && grep -q "passed probation" "$K/events.log" && live && echo 1 || echo 0) "fresh $RELV"
+          # v5 RELEASE GATE lines (Mac + Linux; Windows: ci/panel.ps1). Sourced by ci/gate.sh on the FRESH install of REL, test licence + made-up data only.
+          # FOUNDER-RULE Joel 29 Dec 2026: his control panel, delete + reinstall, the masked learning feed. Prints GATE p|a|f|c|d and MEASURED lines.
+          #   p  every panel action confirms in under 2 s (pause, resume, turn off, turn on window + icon, cut, reconnect, feed switch), measured
+          #   a  Vera/Bruce switch (box1 TEST copies) shown in the panel within 15 s both ways; a WhatsApp-side pause shows too (Linux leg)
+          #   f  feed OFF = nothing recorded or sent; ON = only records that passed check 2 reach box1; the planted record is dropped
+          #   c  cut off from the internet within 2 s; 0 non-loopback TCP connections from any Bella process for 180 s, through one restart;
+          #      Vantage's server saw no call from this install; Reconnect brings her back healthy
+          #   d  Delete Bella: only the Reinstall Bella files are left; the Desktop file reinstalls; her rules/voice/settings come back; licence off/on
+          # Bella's processes = programs started from her own folder (command line starts with "$DIR/"), never a pattern anywhere in a command line.
+          ms() { python3 -c 'import time;print(int(time.time()*1000))'; }
+          sj() { python3 -c "import sys,json
+          try: d=json.load(sys.stdin)
+          except Exception: print(''); sys.exit()
+          for k in '$1'.split('.'):
+            d=d.get(k) if isinstance(d,dict) else None
+          print('' if d is None else (json.dumps(d) if isinstance(d,(dict,list,bool)) else d))"; }
+          pv() { sj "$1" < "$DIR/status.json"; }
+          panel() { curl -s -m 15 -X "$1" -H "X-Bella-Token: $(pv token)" -H 'content-type: application/json' ${3:+-d "$3"} "http://127.0.0.1:$(pv port)$2"; }
+          eng() { sj "$1" 2>/dev/null < "$DIR/run/engine.json"; }
+          epid() { eng pid; }
+          alive() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
+          bp() { pgrep -f "^$DIR/"; }
+          bpids() { bp | tr '\n' ',' | sed 's/,$//'; }
+          netc() { local p; p=$(bpids); [ -z "$p" ] && { echo 0; return; }; lsof -nP -a -iTCP -p "$p" 2>/dev/null | awk 'NR>1 && $0 !~ /LISTEN/ && $0 !~ /127\.0\.0\.1:[0-9]+->127\.0\.0\.1/ && $0 !~ /\[::1\]/' | wc -l | tr -d ' '; }
+          netshow() { local p; p=$(bpids); [ -n "$p" ] && lsof -nP -a -iTCP -p "$p" 2>/dev/null | awk '$0 !~ /LISTEN/' | head -8; }
+          P_OK=1; A_OK=1; F_OK=1; C_OK=1; D_OK=1
+          timed() { local name=$1 cond=$2 t0=$3 lim=${4:-2000}; local t; while :; do if eval "$cond"; then t=$(( $(ms) - t0 )); break; fi; if [ $(( $(ms) - t0 )) -gt 10000 ]; then t=99999; break; fi; sleep 0.1; done
+            echo "MEASURED panel $name: ${t} ms"; if [ "$t" -le "$lim" ]; then ok "$name confirmed in ${t} ms"; else bad "$name took ${t} ms (limit $lim)"; P_OK=0; fi; }
+          ag() { panel GET "/api/agents?fresh=1" | sj "agents.$1.state"; }
+
+          echo "== v5 panel. her window, on the fresh install"
+          waitfor 400 '[ "$(eng py)" = true ]' && ok "privacy filter ready ($(el))" || { bad "privacy filter not ready"; diag; }
+          r=$(panel GET /api/state); [ "$(echo "$r" | sj cut)" = false ] && ok "panel state answers (with his token)" || { bad "panel state: $r"; P_OK=0; }
+          [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$(pv port)/api/state")" = 401 ] && ok "panel refuses without his token (401)" || { bad "panel open without token"; P_OK=0; }
+          [ "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: evil.example' -H "X-Bella-Token: $(pv token)" "http://127.0.0.1:$(pv port)/api/state")" = 403 ] && ok "panel refuses another host name (403)" || { bad "host check missing"; P_OK=0; }
+          t0=$(ms); panel POST /api/pause '{}' >/dev/null; timed pause '[ -f "$DIR/data/PAUSED" ]' $t0
+          t0=$(ms); panel POST /api/resume '{}' >/dev/null; timed resume '[ ! -f "$DIR/data/PAUSED" ]' $t0
+          E1=$(epid); t0=$(ms); panel POST /api/off '{}' >/dev/null; timed "turn off" '! alive "$E1" && [ -f "$DIR/BELLA_OFF" ] && [ "$(panel GET /api/state | sj off)" = true ]' $t0
+          sleep 5; E=$(epid); if alive "$E" && [ "$E" != "$E1" ]; then bad "engine came back while off"; P_OK=0; else ok "stays off (no engine) 5 s later"; fi
+          t0=$(ms); r=$(panel POST /api/on '{}'); timed "turn on (window)" '[ "$(echo "$r" | sj state)" = starting ] && [ ! -f "$DIR/BELLA_OFF" ]' $t0
+          t1=$(ms); waitfor 120 'E2=$(epid); alive "$E2" && [ "$E2" != "$E1" ] && [ "$(eng py)" = true ]' && echo "MEASURED turn on: engine running with privacy filter $(( ($(ms)-t1)/1000 )) s after Turn on" || { bad "engine not back after Turn on"; P_OK=0; diag; }
+          panel POST /api/off '{}' >/dev/null; sleep 2; t0=$(ms); "$B" open >/dev/null 2>&1; timed "turn on (Bella icon)" '[ ! -f "$DIR/BELLA_OFF" ]' $t0
+          waitfor 120 'alive "$(epid)" && [ "$(eng py)" = true ]' && ok "Bella icon turned her on again" || { bad "icon did not turn her on"; P_OK=0; }
+
+          echo "== v5 agents. Vera / Bruce switches (box1 TEST copies)"
+          waitfor 45 '[ "$(ag vera)" = on ] && [ "$(ag bruce)" = on ]' && ok "panel shows Vera and Bruce on (real state reported by box1)" || { bad "agents not shown: $(panel GET '/api/agents?fresh=1' | head -c 300)"; A_OK=0; }
+          for AG in vera bruce; do
+            t0=$(ms); r=$(panel POST /api/agent "{\"agent\":\"$AG\",\"on\":false}"); [ "$(echo "$r" | sj ok)" = true ] || { bad "$AG off not sent: $r"; A_OK=0; }
+            waitfor 30 '[ "$(ag $AG)" = paused ]'; t=$(( $(ms)-t0 )); echo "MEASURED agent switch $AG off: ${t} ms to show in the panel"; [ $t -le 15000 ] && ok "$AG off shown in ${t} ms" || { bad "$AG off took ${t} ms"; A_OK=0; }
+            t0=$(ms); panel POST /api/agent "{\"agent\":\"$AG\",\"on\":true}" >/dev/null
+            waitfor 30 '[ "$(ag $AG)" = on ]'; t=$(( $(ms)-t0 )); echo "MEASURED agent switch $AG on: ${t} ms to show in the panel"; [ $t -le 15000 ] && ok "$AG on shown in ${t} ms" || { bad "$AG on took ${t} ms"; A_OK=0; }
+          done
+          if [ -n "${BOX1_SSH:-}" ]; then   # Linux leg (Vantage): the agent's own WhatsApp pause path still works and the panel shows it
+            LIC=$(api POST /v1/check '{"install_id":"","target":"x","status":"gate"}' | sj licence)
+            $BOX1_SSH "node /opt/bella-agent-switch/test-agents.cjs whatsapp $LIC vera pause" >/dev/null; t0=$(ms)
+            waitfor 30 '[ "$(ag vera)" = paused ]'; t=$(( $(ms)-t0 )); echo "MEASURED WhatsApp-side pause shown in panel: ${t} ms"
+            [ $t -le 15000 ] && ok "Vera test agent paused by its own WhatsApp command: panel shows it in ${t} ms" || { bad "WhatsApp pause not shown"; A_OK=0; }
+            $BOX1_SSH "node /opt/bella-agent-switch/test-agents.cjs whatsapp $LIC vera resume" >/dev/null
+            waitfor 30 '[ "$(ag vera)" = on ]' && ok "resumed by WhatsApp: panel shows on" || { bad "WhatsApp resume not shown"; A_OK=0; }
+            echo "NOTE linux-only: WhatsApp-side pause/resume driven on box1 (the CI machines cannot reach box1)"
+          fi
+          gate a $A_OK "agent switch on box1 test agents, panel <= 15 s"
+
+          echo "== v5 feed. masked learning feed (ships OFF)"
+          fc() { eng "feed.$1"; }
+          tf() { api GET /v1/test-feed | sj "$1"; }
+          [ "$(panel GET /api/state | sj feed)" = false ] && ok "feed is OFF by default" || { bad "feed not off by default"; F_OK=0; }
+          api POST /v1/test-chat "{\"text\":\"Can you check what time the clinic opens next week?\"}" >/dev/null; api POST /v1/test-chat "{\"text\":\"Can you check what time the clinic opens next week?\"}" >/dev/null; sleep 45
+          [ "$(fc recorded)" = 0 ] && [ "$(fc sent)" = 0 ] && [ ! -s "$DIR/feed/spool.jsonl" ] && [ "$(tf inbox_records)" = 0 ] && ok "feed OFF: 0 recorded, 0 sent, box1 holds 0 records (after 2 chats)" || { bad "feed OFF sent something: rec=$(fc recorded) sent=$(fc sent) box1=$(tf inbox_records)"; F_OK=0; }
+          t0=$(ms); r=$(panel POST /api/feed '{"on":true}'); timed "feed switch on" '[ "$(echo "$r" | sj feed)" = true ]' $t0
+          api POST /v1/test-chat "{\"text\":\"Can you check what time the clinic opens next week?\"}" >/dev/null
+          waitfor 150 '[ "$(fc sent)" -ge 1 ] 2>/dev/null && [ "$(fc dropped)" -ge 1 ] 2>/dev/null' && ok "feed ON: $(fc sent) checked record(s) sent sealed to box1, $(fc dropped) dropped by check 2 (the planted one)" || { bad "feed ON: rec=$(fc recorded) sent=$(fc sent) dropped=$(fc dropped) held=$(fc held)"; F_OK=0; tail -5 "$DIR/engine.log"; }
+          waitfor 30 '[ "$(tf inbox_records)" = "$(fc sent)" ]' && ok "box1 holds exactly the $(tf inbox_records) checked record(s) (the planted one never left this computer)" || { bad "box1 has $(tf inbox_records), engine sent $(fc sent)"; F_OK=0; }
+          grep -q "Thornbury\|0412 555" "$DIR/engine.log" "$DIR/bella.log" && { bad "planted detail in a log"; F_OK=0; } || ok "planted detail not in any log"
+          S1=$(fc sent); B1=$(tf inbox_records); t0=$(ms); r=$(panel POST /api/feed '{"on":false}'); timed "feed switch off" '[ "$(echo "$r" | sj feed)" = false ]' $t0
+          api POST /v1/test-chat "{\"text\":\"Can you check what time the clinic opens next week?\"}" >/dev/null; sleep 40
+          [ "$(fc sent)" = "$S1" ] && [ "$(tf inbox_records)" = "$B1" ] && [ ! -s "$DIR/feed/spool.jsonl" ] && ok "feed OFF again: nothing more recorded or sent" || { bad "feed OFF again sent: $(fc sent) vs $S1"; F_OK=0; }
+          gate f $F_OK "off=0 sent; on=only check-2-passed records ($S1) reached box1; planted dropped"
+
+          echo "== v5 cut. cut off from the internet"
+          E1=$(epid); t0=$(ms); r=$(panel POST /api/cut '{}'); timed "cut off" '! alive "$E1" && [ -f "$DIR/NET_CUT" ] && [ "$(panel GET /api/state | sj cut)" = true ]' $t0
+          CUT_AT=$(date -u +%Y-%m-%dT%H:%M:%S); sleep 2; N=0; MAXN=0; RESTARTED=0; T=$(date +%s)
+          while [ $(( $(date +%s) - T )) -lt 180 ]; do
+            c=$(netc); N=$((N+c)); [ "$c" -gt "$MAXN" ] && { MAXN=$c; netshow; }
+            if [ $RESTARTED = 0 ] && [ $(( $(date +%s) - T )) -ge 60 ]; then   # a restart (power cut): every Bella process killed, the login start brings her back
+              for p in $(bp); do kill -9 "$p" 2>/dev/null; done; RESTARTED=1; echo "restart: all Bella processes killed at $(( $(date +%s) - T ))s"   # KILL_GUARD_OK=pids from pgrep anchored at the start of the command line to this test install's own folder
+              if [ "$(uname -s)" = Darwin ]; then waitfor 45 'pgrep -f "^$DIR/bin/bella" >/dev/null' && echo "launchd started her again by itself"; fi
+              pgrep -f "^$DIR/bin/bella" >/dev/null || { BELLA_AUTO=1 nohup "$B" run >/dev/null 2>&1 & echo "started again as the login item does"; }
+              waitfor 45 '[ "$(pv state)" = cut ] && "$B" status --json 2>/dev/null | grep -q "\"live\": *true"' && ok "after the restart she came back still cut off (window up, no engine)" || { bad "not back in cut state after restart: $(pv state)"; C_OK=0; }
+            fi
+            sleep 5
+          done
+          echo "MEASURED cut: non-loopback TCP connections seen from Bella processes over 180 s (sampled every 5 s, one restart): $N"
+          [ "$N" = 0 ] && ok "0 TCP connections from any Bella process for 180 s, through one restart" || { bad "$N TCP connection(s) while cut"; C_OK=0; }
+          alive "$(epid)" && { bad "an engine is running while cut"; C_OK=0; } || ok "no engine while cut"
+          SEEN=$(api GET /v1/test-installs | python3 -c "import sys,json;print(max([max(x.get('last_seen') or '',x.get('keeper_seen') or '') for x in json.load(sys.stdin)] or ['']))")
+          [[ "$SEEN" < "$CUT_AT" ]] && ok "Vantage's server saw no call from this install since the cut (last $SEEN, cut $CUT_AT)" || { bad "server saw a call at $SEEN after the cut $CUT_AT"; C_OK=0; }
+          t0=$(ms); r=$(panel POST /api/reconnect '{}'); timed "reconnect" '[ ! -f "$DIR/NET_CUT" ] && [ "$(echo "$r" | sj ok)" = true ]' $t0
+          t1=$(ms); waitfor 180 'alive "$(epid)" && [ "$(eng py)" = true ] && [ "$(pv state)" = running ]' && echo "MEASURED reconnect: running and healthy $(( ($(ms)-t1)/1000 )) s after Reconnect" || { bad "not healthy after Reconnect"; C_OK=0; diag; }
+          ks() { api GET /v1/test-installs | python3 -c "import sys,json;print(max([x.get('keeper_seen') or '' for x in json.load(sys.stdin)] or ['']))"; }
+          waitfor 60 '[[ "$(ks)" > "$CUT_AT" ]]' && ok "keeper checks in again after Reconnect" || { bad "keeper silent after Reconnect"; C_OK=0; }
+          gate c $C_OK "2 s cut, 0 connections 180 s + restart, reconnect healthy"
+          gate p $P_OK "every panel action under 2 s"
+
+          echo "== v5 delete. Delete Bella, then the Desktop file reinstalls her with her rules back"
+          LINE_WANT="curl -fsSL $BASE/i/$KEY | sh"
+          printf -- '- Always sign off with Warm regards (from chat, 2026-12-29)\n' >> "$DIR/data/house-rules.md"; printf 'He writes short, friendly replies.\n' >> "$DIR/data/voice-gmail.md"; rm -f "$DIR/data/AUTO_DRAFT_OFF"
+          d=$(panel GET /api/delete); [ "$(echo "$d" | sj reinstall)" = "$LINE_WANT" ] && ok "Delete shows what it removes and the reinstall line first" || { bad "delete preview: $d"; D_OK=0; }
+          [ "$(panel POST /api/delete '{"confirm":"delete please"}' | sj ok)" = false ] && ok "Delete refused without DELETE typed" || { bad "delete accepted without DELETE"; D_OK=0; }
+          rm -f "$HOME/Desktop/Reinstall Bella.txt" "$HOME/Desktop/Reinstall Bella.command" "${TMPDIR:-/tmp}/bella-delete.log"
+          t0=$(ms); panel POST /api/delete '{"confirm":"DELETE"}' >/dev/null
+          waitfor 300 '[ ! -e "$DIR" ] && ! bp >/dev/null && [ -f "$HOME/Desktop/Reinstall Bella.command" ]'; DT=$(( ($(ms)-t0)/1000 )); echo "MEASURED delete: ${DT} s from DELETE to nothing of Bella left (final backup included)"
+          LEFT=""; [ -e "$DIR" ] && LEFT="$LEFT folder"; bp >/dev/null && LEFT="$LEFT processes"
+          if [ "$(uname -s)" = Darwin ]; then [ -e "$HOME/Library/LaunchAgents/com.vantageai.bella.plist" ] && LEFT="$LEFT login-item"; [ -e "$HOME/Applications/Bella.app" ] && LEFT="$LEFT icon"; launchctl print "gui/$(id -u)/com.vantageai.bella" >/dev/null 2>&1 && LEFT="$LEFT launchd-job"; fi
+          [ -z "$LEFT" ] && ok "nothing of Bella left (folder, processes, login item, icon)" || { bad "left behind:$LEFT"; D_OK=0; cat "${TMPDIR:-/tmp}/bella-delete.log" 2>/dev/null; }
+          ls -1 "$HOME/Desktop" | grep -i bella
+          grep -qF "$LINE_WANT" "$HOME/Desktop/Reinstall Bella.txt" && grep -qF "$LINE_WANT" "$HOME/Desktop/Reinstall Bella.command" && [ -x "$HOME/Desktop/Reinstall Bella.command" ] && ok "Desktop has Reinstall Bella.txt (two plain steps + the line) and Reinstall Bella.command" || { bad "Desktop files wrong"; D_OK=0; }
+          FB=$(api GET /v1/test-faults | grep -c 'deleted-by-him.*final backup sent')
+          [ "$FB" -ge 1 ] && ok "the final masked backup was sent before the removal (reported to Vantage)" || { bad "no final backup reported"; D_OK=0; }
+          [ "$(api POST /v1/check '{"install_id":"","target":"x","status":"gate"}' | sj active)" = true ] && ok "his licence stayed on" || { bad "licence not active after delete"; D_OK=0; }
+          t0=$(ms); sh "$HOME/Desktop/Reinstall Bella.command" >/dev/null 2>&1
+          waitfor 300 'live' && ok "the Desktop file reinstalled her ($(( ($(ms)-t0)/1000 )) s)" || { bad "reinstall from the Desktop file failed"; D_OK=0; diag; }
+          waitfor 300 '[ -f "$DIR/data/.restored" ] && grep -q "Warm regards" "$DIR/data/house-rules.md" 2>/dev/null && grep -q "short, friendly" "$DIR/data/voice-gmail.md" 2>/dev/null && [ ! -f "$DIR/data/AUTO_DRAFT_OFF" ]'
+          RT=$(( ($(ms)-t0)/1000 )); echo "MEASURED delete -> reinstall -> restored: ${RT} s from running the Desktop file to rules/voice/settings back; delete itself ${DT} s"
+          [ -f "$DIR/data/.restored" ] && grep -q "Warm regards" "$DIR/data/house-rules.md" && grep -q "short, friendly" "$DIR/data/voice-gmail.md" && [ ! -f "$DIR/data/AUTO_DRAFT_OFF" ] && ok "her rule, voice note and drafting setting came back from the backup" || { bad "restore incomplete"; D_OK=0; cat "$DIR/data/.restored" 2>/dev/null; tail -5 "$DIR/engine.log"; }
+          api POST /v1/test-off '{}' >/dev/null; waitfor 240 '! live && ! bp >/dev/null' && ok "licence off from Vantage: she stopped" || { bad "not stopped on licence off"; D_OK=0; }
+          [ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/i/$KEY")" = 403 ] && ok "install line refused while the licence is off" || { bad "install line not refused"; D_OK=0; }
+          [ "$(api POST /v1/test-on '{}' | sj active)" = true ] && ok "licence back on" || { bad "licence not back on"; D_OK=0; }
+          t0=$(ms); sh "$HOME/Desktop/Reinstall Bella.command" >/dev/null 2>&1; waitfor 300 live && ok "reinstall works again after the licence is back on ($(( ($(ms)-t0)/1000 )) s)" || { bad "reinstall after licence on failed"; D_OK=0; }
+          grep -q "Warm regards" "$DIR/data/house-rules.md" 2>/dev/null && ok "her rules are still there" || { bad "rules lost"; D_OK=0; }
+          gate d $D_OK "delete ${DT}s, reinstall+restore ${RT}s, licence off/on"
+          rm -f "$HOME/Desktop/Reinstall Bella.txt" "$HOME/Desktop/Reinstall Bella.command"
+          # v6 RELEASE GATE lines (Mac + Linux; Windows: ci/v6.ps1). Sourced by ci/gate.sh on the FRESH install of REL after ci/panel.sh, test licence + made-up mail only.
+          # FOUNDER-RULE Joel 29 Dec 2026 ~11:20pm: off while the laptop sleeps is fine; nothing may be missed or doubled because she slept; she runs at low priority.
+          #   s  sleep: every Bella process frozen (SIGSTOP), wall clock runs on. (a) 120 emails over 5 days, her last good poll 5 days ago -> all drafted once,
+          #      at most 6 per tick, carried over; (b) 3 emails during a 20 min freeze -> drafted within 2 min of waking, launcher checks in at once;
+          #      (c) nothing done twice (the 4 drafted before the sleep stay at 1 draft each)
+          #   n  priority: engine and its children at nice 10 (read back from the OS), launcher + keeper idle near 0 %, 30-email burst CPU share and draft
+          #      time at low vs normal priority (within 20 %), a panel button under 2 s during the burst
+          #   (w is in gate.sh: fault types reach the Doctor once each; stale rule on this licence)
+          S_OK=1; N_OK=1
+          inj() { printf '{"id":"%s","at":%s,"subject":"%s"}\n' "$1" "$2" "${3:-Quick question $1}" >> "$DIR/run/synthetic-inbox.jsonl"; }
+          dj() { python3 -c "import json,sys
+          try: d=json.load(open('$DIR/run/synthetic-drafts.json'))
+          except Exception: d={}
+          $1"; }
+          drafted() { dj "b=d.get('by',{}); print(sum(1 for k in '$*'.split() if b.get(k,0)>=1))"; }
+          doubled() { dj "b=d.get('by',{}); print(sum(1 for k in '$*'.split() if b.get(k,0)>1))"; }
+          ids() { local p=$1 n=$2 i; for i in $(seq 1 $n); do printf '%s%s ' "$p" "$i"; done; }
+          frz() { for p in $(bp); do kill -STOP "$p" 2>/dev/null; done; }
+          thaw() { for p in $(bp); do kill -CONT "$p" 2>/dev/null; done; }
+          nowms() { ms; }
+          lastseen() { api GET /v1/test-installs | python3 -c "import json,sys; print(max([x['last_seen'] or '' for x in json.load(sys.stdin)] or ['']))"; }
+          cpums() { [ -n "$1" ] || { echo 0; return; }; if [ -r "/proc/$1/stat" ]; then awk -v t="$(getconf CLK_TCK)" '{sub(/^.*\) /,""); print int(($12+$13)*1000/t)}' "/proc/$1/stat" 2>/dev/null || echo 0
+            else ps -o time= -p "$1" 2>/dev/null | awk -F'[:.]' '{ if (NF==3) print ($1*60+$2)*1000+$3*10; else if (NF==4) print (($1*60+$2)*60+$3)*1000+$4*10; else print 0 }'; fi; }
+          kids() { pgrep -P "$1" 2>/dev/null; }
+          tree_cpu() { local s=0 p; for p in "$1" $(kids "$1"); do s=$(( s + $(cpums "$p" || echo 0) )); done; echo $s; }
+          ni() { ps -o ni= -p "$1" 2>/dev/null | tr -d ' '; }
+          lpid() { pgrep -f "^$DIR/launcher/" | head -1; }
+          kpid() { pgrep -f "^$K/current/bella-keeper" | head -1; }
+          setlast() { python3 -c "import json,os,datetime
+          f='$DIR/data/state.json'; d=json.load(open(f)); g=d.setdefault('inboxes',{}).setdefault('gmail',{})
+          g['lastOkPoll']=(datetime.datetime.utcnow()-datetime.timedelta(days=$1)).strftime('%Y-%m-%dT%H:%M:%S.000Z')
+          open(f+'.t','w').write(json.dumps(d)); os.replace(f+'.t',f); print(g['lastOkPoll'])"; }
+          quiet() { local h0 h1; h0=$(cat "$DIR/data/heartbeat" 2>/dev/null); sleep 8; h1=$(cat "$DIR/data/heartbeat" 2>/dev/null); [ "$h0" = "$h1" ]; }   # no tick ran for 8 s (paused)
+
+          echo "== v6 sleep. nothing missed or doubled because the computer slept"
+          rm -f "$DIR/run/synthetic-inbox.jsonl"
+          waitfor 120 '[ "$(eng py)" = true ] && [ -f "$DIR/data/heartbeat" ]' || { bad "engine not ready for the sleep test"; diag; }
+          E0=$(epid); T=$(( $(date +%s) * 1000 ))
+          PRE=$(ids pre 4); for i in 1 2 3 4; do inj "pre$i" $(( T - i * 60000 )) "Before the sleep $i"; done
+          waitfor 90 '[ "$(drafted $PRE)" = 4 ]' && ok "4 emails drafted before the sleep ($(el))" || { bad "pre-sleep emails not drafted ($(drafted $PRE)/4)"; S_OK=0; tail -5 "$DIR/data/agent.log"; }
+
+          echo "-- (a) 120 emails over 5 days while she was frozen, her last good poll 5 days ago"
+          touch "$DIR/data/PAUSED"; waitfor 40 quiet; frz; FZ=$(date +%s)
+          echo "frozen: $(bp | wc -l | tr -d ' ') Bella processes stopped"
+          rm -f "$DIR/data/PAUSED"; echo "last good poll set to $(setlast 5)"
+          T=$(( $(date +%s) * 1000 )); A=$(ids old 120)
+          for i in $(seq 1 120); do inj "old$i" $(( T - 5 * 86400000 + i * 3600000 - 1800000 )) "Sent while she slept $i"; done
+          sleep 160; thaw; TH=$(ms); echo "thawed after $(( $(date +%s) - FZ )) s frozen"
+          waitfor 900 '[ "$(drafted $A)" = 120 ]'; AT=$(( ($(ms) - TH) / 1000 ))
+          NA=$(drafted $A); echo "MEASURED catch-up: $NA of 120 emails (dated over 5 days) drafted ${AT} s after waking"
+          [ "$NA" = 120 ] && ok "all 120 drafted after the freeze" || { bad "only $NA of 120 drafted"; S_OK=0; tail -8 "$DIR/data/agent.log"; }
+          MX=$(dj "t=d.get('ticks',[]); print(max([b-a for a,b in zip(t,t[1:])] or [0]))"); echo "MEASURED most drafts between two polls: $MX (limit 6 per tick)"
+          [ "${MX:-99}" -le 6 ] && ok "work per tick stayed bounded ($MX)" || { bad "a tick did $MX drafts"; S_OK=0; }
+          grep -q "carried to the next poll" "$DIR/data/agent.log" && ok "the rest was carried to the next poll (agent.log)" || { bad "no carry-over logged"; S_OK=0; }
+          grep -q "woke (" "$DIR/data/agent.log" && ok "Bella saw the wake and polled at once" || { bad "no wake line in agent.log"; S_OK=0; }
+          grep -q "woke: timer" "$DIR/engine.log" && ok "engine saw the wake (refreshed sign-in, then poll)" || { bad "no wake line in engine.log"; S_OK=0; }
+          grep -q "woke:" "$DIR/bella.log" && ok "launcher saw the wake" || { bad "no wake line in bella.log"; S_OK=0; }
+          grep -q "woke" "$K/events.log" && ok "keeper saw the wake (probation and heartbeat clocks moved on)" || { bad "no wake line in keeper events"; S_OK=0; }
+
+          echo "-- (b) 3 emails during a 20 minute sleep"
+          touch "$DIR/data/PAUSED"; waitfor 40 quiet; frz; FZ=$(date +%s); rm -f "$DIR/data/PAUSED"
+          T=$(( $(date +%s) * 1000 )); B3=$(ids nap 3); for i in 1 2 3; do inj "nap$i" $(( T + i * 1000 )) "During the nap $i"; done
+          sleep 1200; thaw; TH=$(ms); TS=$(date -u +%Y-%m-%dT%H:%M:%S)
+          waitfor 150 '[ "$(drafted $B3)" = 3 ]'; BT=$(( ($(ms) - TH) / 1000 ))
+          echo "MEASURED nap: 3 emails sent during a $(( $(date +%s) - FZ - BT )) s freeze drafted ${BT} s after waking"
+          [ "$(drafted $B3)" = 3 ] && [ "$BT" -le 120 ] && ok "3 nap emails drafted within 2 min of waking (${BT} s)" || { bad "nap emails: $(drafted $B3)/3 in ${BT} s"; S_OK=0; }
+          waitfor 60 '[[ "$(lastseen)" > "$TS" ]]' && ok "licence check-in sent at once after waking ($(( ($(ms) - TH) / 1000 )) s)" || { bad "no check-in within 60 s of waking"; S_OK=0; }
+          grep -q "checked in after waking" "$DIR/bella.log" && ok "launcher logged its wake check-in" || { bad "no wake check-in line"; S_OK=0; }
+
+          echo "-- (c) nothing done twice"
+          D2=$(doubled $PRE $A $B3); echo "MEASURED doubles: $D2 emails with more than one draft (of 127)"
+          [ "$D2" = 0 ] && ok "no email drafted twice; the 4 before the sleep still have 1 draft each" || { bad "$D2 emails drafted twice"; S_OK=0; }
+          [ "$(epid)" = "$E0" ] && ok "same engine all the way through (no restart caused by the sleeps)" || { bad "engine restarted during the sleep test ($E0 -> $(epid))"; S_OK=0; }
+          live && ok "running after both sleeps" || { bad "not running after the sleeps"; S_OK=0; diag; }
+          gate s $S_OK "120 over 5 days in ${AT:-?}s, nap 3 in ${BT:-?}s, doubles ${D2:-?}"
+
+          echo "== v6 priority. she runs at low priority"
+          E=$(epid); EN=$(ni "$E"); echo "MEASURED engine nice: $EN"
+          [ "$EN" = 10 ] && ok "engine runs at nice 10 (read back from the OS)" || { bad "engine nice is '$EN'"; N_OK=0; }
+          KN=""; for c in $(kids "$E"); do KN="$KN $(ni "$c")"; done; echo "MEASURED engine children nice:${KN:- none}"
+          [ -n "$KN" ] && ! echo $KN | tr ' ' '\n' | grep -qv '^10$' && ok "every engine child at nice 10 ($(echo $KN | wc -w | tr -d ' ') children)" || { [ -z "$KN" ] && ok "engine has no child processes running now" || { bad "a child is not at nice 10:$KN"; N_OK=0; }; }
+          LP=$(lpid); KP=$(kpid); [ -n "$LP" ] && [ -n "$KP" ] || { bad "launcher or keeper process not found ($LP/$KP)"; N_OK=0; pgrep -af "$DIR/" | cut -c1-160; }; echo "launcher pid $LP nice $(ni "$LP"), keeper pid $KP nice $(ni "$KP")"
+          sleep 20; l0=$(cpums "$LP"); k0=$(cpums "$KP"); w0=$(ms); sleep 60; l1=$(cpums "$LP"); k1=$(cpums "$KP"); w=$(( $(ms) - w0 ))
+          LPC=$(python3 -c "print(round(100*($l1-$l0)/$w,2))"); KPC=$(python3 -c "print(round(100*($k1-$k0)/$w,2))")
+          echo "MEASURED idle CPU over 60 s: launcher ${LPC} %, keeper ${KPC} % of one core"
+          python3 -c "import sys; sys.exit(0 if $LPC < 1 and $KPC < 1 else 1)" && ok "launcher and keeper idle near 0 % (${LPC} %, ${KPC} %)" || { bad "idle CPU launcher ${LPC} %, keeper ${KPC} %"; N_OK=0; }
+          burst() { local tag=$1 T B t0 c0 c1 w; T=$(( $(date +%s) * 1000 )); B=$(ids "$tag" 30); E=$(epid); c0=$(tree_cpu "$E"); t0=$(ms)
+            for i in $(seq 1 30); do inj "$tag$i" $(( T + i )) "Burst $tag $i"; done
+            if [ "$tag" = lo ]; then sleep 3; local p0; p0=$(ms); panel POST /api/pause '{}' >/dev/null; timed "pause during the burst" '[ -f "$DIR/data/PAUSED" ]' $p0; p0=$(ms); panel POST /api/resume '{}' >/dev/null; timed "resume during the burst" '[ ! -f "$DIR/data/PAUSED" ]' $p0; fi
+            waitfor 600 '[ "$(drafted $B)" = 30 ]'; w=$(( $(ms) - t0 )); c1=$(tree_cpu "$E")
+            BTIME=$(( w / 1000 )); BCPU=$(python3 -c "print(round(100*($c1-$c0)/$w,1))"); BN=$(drafted $B)
+            echo "MEASURED burst $tag (nice $(ni "$E")): $BN of 30 drafted in ${BTIME} s, engine + children CPU $(( c1 - c0 )) ms = ${BCPU} % of one core"; }
+          renice_to() { local p; for p in $(epid) $(kids "$(epid)"); do sudo -n renice -n "$1" -p "$p" >/dev/null 2>&1 || renice -n "$1" -p "$p" >/dev/null 2>&1; done; }
+          renice_to 0; NN=$(ni "$(epid)")
+          if [ "$NN" = 0 ]; then burst hi; HT=$BTIME; HC=$BCPU; renice_to 10; else echo "normal-priority leg skipped: could not raise the engine back to nice 0 here"; HT=""; fi
+          [ "$(ni "$(epid)")" = 10 ] || { bad "engine not back at nice 10"; N_OK=0; }
+          burst lo; LT=$BTIME; LC=$BCPU
+          [ "$BN" = 30 ] && ok "30-email burst drafted at low priority in ${LT} s" || { bad "low-priority burst: $BN of 30"; N_OK=0; }
+          python3 -c "import sys; sys.exit(0 if $LC < 25 else 1)" && ok "engine average CPU during the burst ${LC} % of one core (limit 25 %)" || { bad "burst CPU ${LC} % of one core"; N_OK=0; }
+          if [ -n "$HT" ]; then echo "MEASURED draft time low vs normal priority: ${LT} s vs ${HT} s (CPU ${LC} % vs ${HC} %)"
+            [ "$LT" -le $(( HT * 12 / 10 + 5 )) ] && ok "low priority drafts within 20 % of normal (${LT} s vs ${HT} s, 5 s = one poll of slack)" || { bad "low priority slower: ${LT} s vs ${HT} s"; N_OK=0; }; fi
+          if [ "$(uname -s)" = Darwin ]; then
+            echo "-- Mac background mode (QoS), measured, switched by Vantage per licence (default off)"
+            api POST /v1/test-low-qos '{"on":true}' >/dev/null; sleep 40   # the launcher reads it at its next check-in (30 s on a test licence)
+            E1=$(epid); panel POST /api/off '{}' >/dev/null; waitfor 30 '! alive "$E1"'; panel POST /api/on '{}' >/dev/null; waitfor 150 'E2=$(epid); alive "$E2" && [ "$E2" != "$E1" ] && [ "$(eng py)" = true ]'
+            echo "engine restarted with background mode; ps pri: $(ps -o pri= -p "$(epid)" | tr -d ' ') (was normal-mode pri before)"
+            burst qos; QT=$BTIME; QC=$BCPU
+            echo "MEASURED Mac background mode burst: ${QT} s (low priority without it ${LT} s), CPU ${QC} %"
+            [ "$BN" = 30 ] && ok "burst drafted with background mode on (${QT} s)" || { bad "background-mode burst: $BN of 30"; N_OK=0; }
+            api POST /v1/test-low-qos '{"on":false}' >/dev/null
+          fi
+          gate n $N_OK "nice ${EN}, burst ${LT:-?}s at ${LC:-?}% (normal ${HT:-n/a}s), idle launcher ${LPC}% keeper ${KPC}%"
+
+          echo "== v6 Doctor stale rule on this licence (dry run of the Doctor watcher, nothing filed)"
+          dw() { api GET "/v1/test-doctor?plus_h=$1" | python3 -c "import json,sys
+          d=json.load(sys.stdin); s=d.get('stale') or {}
+          print(s.get('state',''), s.get('status',''), ','.join(d.get('jobs',[])))"; }
+          word() { dw 0 | awk '{print $2}'; }
+          r=$(dw 0); echo "now: $r"; set -- $r; [ "$1" = ok ] && ok "checked in recently: ok ($2)" || { bad "fresh check-in reads '$r'"; W_OK=0; }
+          r=$(dw 73); echo "+73 h, last word running: $r"; set -- $r; [ "$1" = missing ] && echo "$3" | grep -q ":missing" && ok "73 h of silence while running -> one 'missing' Doctor job" || { bad "running + 73 h reads '$r'"; W_OK=0; }
+          panel POST /api/pause '{}' >/dev/null; waitfor 75 'word | grep -q -- "-paused$"'; r=$(dw 73); echo "+73 h, paused: $r"; set -- $r
+          [ "$1" = quiet-on-purpose ] && ok "paused on purpose -> no alarm ($2)" || { bad "paused reads '$r'"; W_OK=0; }; panel POST /api/resume '{}' >/dev/null
+          E1=$(epid); panel POST /api/off '{}' >/dev/null; waitfor 75 '[ "$(word)" = off ]'; r=$(dw 73); echo "+73 h, turned off: $r"; set -- $r
+          [ "$1" = quiet-on-purpose ] && ok "turned off on purpose -> no alarm" || { bad "off reads '$r'"; W_OK=0; }
+          panel POST /api/on '{}' >/dev/null; waitfor 150 'E2=$(epid); alive "$E2" && [ "$E2" != "$E1" ] && [ "$(eng py)" = true ]' || { bad "not back on after off"; W_OK=0; }
+          waitfor 75 'word | grep -q "^running"'
+          panel POST /api/cut-notice '{}' >/dev/null; waitfor 15 '[ "$(word)" = cut-asked ]'; r=$(dw 73); echo "+73 h, asked to cut off: $r"; set -- $r
+          [ "$1" = quiet-on-purpose ] && ok "Cut off pressed (Vantage told before the cut) -> no alarm" || { bad "cut-asked reads '$r'"; W_OK=0; }
+          waitfor 75 'word | grep -q "^running"' && ok "next check-in says running again" || bad "status stuck at $(word)"
+          gate w $W_OK "faults once per type + stale rule (ok / missing / paused / off / cut)"
+            api POST /v1/test-off '{}' >/dev/null; waitfor 240 '! live && ! pgrep -f "$DIR/" >/dev/null' && ok "fresh install stopped on licence off" || bad "fresh install still running"
+            curl -fsSL "$BASE/uninstall.sh" | sh && [ ! -e "$DIR" ] && ok "uninstalled clean" || bad "uninstall left files"
+            if [ "$(uname -s)" = Darwin ]; then [ ! -e "$HOME/Library/LaunchAgents/com.vantageai.bella.plist" ] && ok "LaunchAgent removed" || bad "LaunchAgent left"; fi
+          else bad "no KEY2 for the fresh-install check"; fi
+          echo "RESULT pass=$PASS fail=$FAILN total_time=$(el)"
+          [ $FAILN -eq 0 ]
+
+      - name: Windows - release gate (r2 move, next, rollback, golden, keeper, fresh install)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          # v4 RELEASE GATE on Windows (same checks as ci/gate.sh). Test licences + made-up data only.
+          # Needs $env:BASE, $env:KEY (test licence, own channel, starts on r2), $env:KEY2 (fresh-install licence on REL), $env:REL, $env:GOLD.
+          $ErrorActionPreference = 'Continue'; $ProgressPreference = 'SilentlyContinue'
+          $env:BELLA_NO_BROWSER = '1'; $env:BELLA_SKIP_CLAUDE = '1'
+          $Base = $env:BASE; $script:Key = $env:KEY; $Rel = $env:REL
+          $script:Pass = 0; $script:Fail = 0; $T0 = Get-Date
+          function El { "{0}s" -f [int]((Get-Date) - $T0).TotalSeconds }
+          function Secs($t) { [int]((Get-Date) - $t).TotalSeconds }
+          function Ok($m) { Write-Host "PASS: $m"; $script:Pass++ }
+          function Bad($m) { Write-Host "FAIL: $m"; $script:Fail++ }
+          function Gate($id, $cond, $m) { if ($cond) { Write-Host "GATE $id PASS $m" } else { Write-Host "GATE $id FAIL $m"; $script:Fail++ } }
+          $Dir = Join-Path $env:LOCALAPPDATA 'Bella'; $B = Join-Path $Dir 'bin\bella.exe'; $K = Join-Path $Dir 'keeper'
+          function Api($m, $p, $b) { $h = @{ 'x-bella-licence' = $script:Key }; if ($b) { Invoke-RestMethod -Method $m -Uri "$Base$p" -Headers $h -ContentType 'application/json' -Body $b } else { Invoke-RestMethod -Method $m -Uri "$Base$p" -Headers $h } }
+          function St { try { (& $B status --json 2>$null | Out-String | ConvertFrom-Json) } catch { $null } }
+          # the version the RUNNING service wrote (status.json), not the version of whichever binary answers `status`
+          function Lv { if (Live) { try { (Get-Content (Join-Path $Dir 'status.json') -Raw | ConvertFrom-Json).version } catch { '' } } else { '' } }
+          function Live { & $B status *> $null; return ($LASTEXITCODE -eq 0) }
+          function On { try { (Get-Content (Join-Path $K 'state.json') -Raw | ConvertFrom-Json).on } catch { '' } }
+          function Evs { Get-Content (Join-Path $K 'events.log') -ErrorAction SilentlyContinue | Out-String }
+          function Has($pat) { (Evs) -match $pat }
+          function WaitFor($secs, [scriptblock]$cond) { $t = Get-Date; while (((Get-Date) - $t).TotalSeconds -lt $secs) { if (& $cond) { return $true }; Start-Sleep 3 }; return $false }
+          function Publish($r) { Api POST '/v1/test-publish' ("{`"release`":`"$r`"}") | Out-Null; Write-Host "published $r at $(El)" }
+          function ShaF($p) { (Get-Content $p -Raw -ErrorAction SilentlyContinue) -replace '\s', '' }
+          function Diag { Write-Host '--- diag'; St | ConvertTo-Json -Compress; Get-Content (Join-Path $K 'state.json') -Raw -ErrorAction SilentlyContinue; Get-Content (Join-Path $K 'events.log') -Tail 20 -ErrorAction SilentlyContinue; Get-Content (Join-Path $Dir 'bella.log') -Tail 15 -ErrorAction SilentlyContinue }
+          function AnyBella { Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -like "$Dir*" } }
+          function KeeperV { try { ((& (Join-Path $K 'current\bella-keeper.exe') version) -split ' ')[1] } catch { '' } }
+
+          Write-Host '== r2. an r2 install moves onto the keeper layout by itself'
+          try { Invoke-RestMethod "$Base/w/$($script:Key)" | Invoke-Expression; Ok "r2 paste line installed ($(El))" } catch { Bad "r2 install failed: $_" }
+          if (WaitFor 300 { Live }) { Ok "r2 running ($(El))" } else { Bad 'r2 not running'; Diag }
+          $V0 = Lv; Write-Host "running launcher $V0 (r2)"
+          if (Test-Path (Join-Path $K 'state.json')) { Bad 'keeper layout already there on r2' } else { Ok 'r2 has no keeper (old layout)' }
+          $pub = Get-Date; Publish $Rel
+          if (WaitFor 300 { (Test-Path (Join-Path $K 'state.json')) -and ((& $B shim-version 2>$null) -match 'bella-shim') -and (Lv) -and ((Lv) -ne $V0) -and (Live) }) { Ok "moved to the keeper layout and running launcher $(Lv) $(Secs $pub)s after publish" } else { Bad 'r2 did not move'; Diag }
+          $RelV = Lv
+          if (WaitFor 400 { Has 'passed probation' }) { Ok "the new launcher passed probation (licence + update poll + healthy engine) ($(El))" } else { Bad 'no probation pass'; Diag }
+          & $B shim-version; Get-ChildItem -Recurse (Join-Path $Dir 'launcher'), $K -ErrorAction SilentlyContinue | Select-Object -First 30 FullName | Out-String | Write-Host
+          Write-Host "SHA launcher=$(ShaF (Join-Path $Dir 'launcher\current\bella-launcher.sha'))"
+          Write-Host "SHA keeper=$(ShaF (Join-Path $K 'current\bella-keeper.sha'))"
+          Write-Host "SHA shim=$(ShaF (Join-Path $Dir 'bin\bella.sha'))"
+          Write-Host "SHA golden_launcher=$(ShaF (Join-Path $Dir 'launcher\golden\bella-launcher.sha'))"
+          if (Test-Path (Join-Path $K 'golden\bella-keeper.exe')) { Ok 'golden keeper on disk' } else { Bad 'no golden keeper' }
+          $run = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).Bella
+          if ($run -like '*bin\bella.exe*') { Ok 'login item still points at bin\bella.exe (now the shim)' } else { Bad "Run key is $run" }
+          if (Get-Process bella-keeper -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$K*" }) { Ok 'keeper process running' } else { Bad 'no keeper process' }
+          Gate r2 ((On) -eq 'current' -and (Has 'passed probation') -and (Live)) "r2 -> $RelV, nothing typed"
+
+          Write-Host '== ii. takes the NEXT dummy build by itself'
+          $pub = Get-Date; Publish "$Rel-next"
+          if (WaitFor 300 { ((Lv) -eq "$RelV-next") -and (Live) }) { Ok "running $RelV-next $(Secs $pub)s after publish" } else { Bad 'next build not taken'; Diag }
+          if (WaitFor 300 { ([regex]::Matches((Evs), 'passed probation')).Count -ge 2 }) { Ok "next build passed probation ($(Secs $pub)s after publish)" } else { Bad 'next build no probation pass'; Diag }
+          Gate ii (((Lv) -eq "$RelV-next") -and ((On) -eq 'current')) "took $RelV-next by itself"
+
+          Write-Host '== iii. a broken build (right version, never checks in) is rolled back by itself'
+          $pub = Get-Date; Publish "$Rel-nopoll"
+          if (WaitFor 200 { Has 'nopoll swapped in' }) { Ok "broken build swapped in (it printed the right version) ($(Secs $pub)s)" } else { Bad 'broken build never swapped in'; Diag }
+          $rev = $null
+          if (WaitFor 600 { ((On) -eq 'previous') -and ((Lv) -eq "$RelV-next") -and (Live) }) { $rev = Secs $pub; Ok "rolled back to $RelV-next by itself ${rev}s after the broken build was published" } else { Bad 'no rollback'; Diag }
+          Write-Host "MEASURED auto-revert (broken build, probation $(Get-Content (Join-Path $K 'probation_s'))s): ${rev}s from publish to the previous build running"
+          if (WaitFor 120 { (Api GET '/v1/test-faults' | Out-String) -match 'launcher-revert' }) { Ok 'the revert was reported to Vantage (faults)' } else { Bad 'revert not reported' }
+          Gate iii (((On) -eq 'previous') -and ((Lv) -eq "$RelV-next") -and (Live)) "nopoll -> previous in ${rev}s"
+
+          Write-Host '== iv. current AND previous broken -> golden'
+          $pub = Get-Date; Publish "$Rel-crash60"
+          if (WaitFor 300 { Has 'crash60 \(current\) passed probation' }) { Ok "crash-after-60s build passed probation (as such a build would), now current ($(Secs $pub)s)" } else { Bad 'crash60 did not pass probation'; Diag }
+          $pub2 = Get-Date; Publish "$Rel-nopoll2"
+          $grev = $null
+          if (WaitFor 900 { ((On) -eq 'golden') -and (Live) }) { $grev = Secs $pub2; Ok "on the golden launcher, running ($(Lv)) ${grev}s after the second broken build" } else { Bad 'did not reach golden'; Diag }
+          Get-Content (Join-Path $K 'events.log') -Tail 15
+          Write-Host "MEASURED to golden: ${grev}s"
+          Gate iv (((On) -eq 'golden') -and (Live)) "golden $(Lv) running"
+
+          Write-Host '== v. from golden it still takes the next good build'
+          $pub = Get-Date; Publish $Rel
+          if (WaitFor 400 { ((Lv) -eq $RelV) -and ((On) -eq 'current') -and (Live) }) { Ok "back on $RelV from golden $(Secs $pub)s after publish" } else { Bad 'stuck on golden'; Diag }
+          Gate v ((Lv) -eq $RelV) ''
+
+          Write-Host '== k. keeper self-update with probation; a bad keeper is put back by the shim'
+          $pub = Get-Date; Publish "$Rel-knext"
+          if (WaitFor 300 { ((KeeperV) -like '*-next') -and (Has 'keeper passed probation') -and (Live) }) { Ok "keeper updated itself to $(KeeperV) and passed probation ($(Secs $pub)s)" } else { Bad 'keeper did not update'; Diag }
+          $pub = Get-Date; Publish "$Rel-kbad"
+          if (WaitFor 400 { (Has 'keeper-revert') -and ((KeeperV) -like '*-next') -and (Live) }) { Ok "bad keeper (exits non-zero) put back to the previous keeper by the shim ($(Secs $pub)s)" } else { Bad 'bad keeper not put back'; Diag }
+          Gate k ((Has 'keeper-revert') -and (Live)) ''
+
+          Write-Host '== w. every fault type reaches the Doctor once (dry run of the Doctor watcher for this licence; nothing filed)'
+          $script:W_OK = $true; $dw = Api GET '/v1/test-doctor'; Write-Host "doctor (dry): $($dw | ConvertTo-Json -Compress)"
+          foreach ($t in 'launcher-revert', 'keeper-revert') { $c = @($dw.jobs | Where-Object { $_ -eq $t }).Count; if ($c -eq 1) { Ok "$t -> one Doctor job (a rollback files a job)" } else { Bad "$t -> $c Doctor jobs"; $script:W_OK = $false } }
+          if (@($dw.jobs).Count -eq @($dw.jobs | Select-Object -Unique).Count -and $dw.merged -ge 1) { Ok "one job per type, repeats merged into it ($($dw.merged) rows merged)" } else { Bad 'Doctor jobs not one per type'; $script:W_OK = $false }
+          Write-Host '== licence off, then uninstall (the r2-moved install)'
+          Api POST '/v1/test-off' '{}' | Out-Null; Ok 'licence switched off'
+          $off = Get-Date
+          if (WaitFor 240 { -not (Live) -and -not (AnyBella) }) { Ok "everything stopped by itself $(Secs $off)s after switch-off" } else { Bad 'still running after licence off'; AnyBella | Format-Table Name, Path | Out-String | Write-Host }
+          & $B start; $rc = $LASTEXITCODE; if ($rc -eq 3) { Ok 'restart refused while off (exit 3)' } else { Bad "restart not refused ($rc)" }
+          try { Invoke-RestMethod "$Base/uninstall.ps1" | Invoke-Expression } catch {}
+          if (-not (Test-Path $Dir)) { Ok 'uninstalled clean' } else { Bad 'uninstall left files'; Get-ChildItem -Recurse $Dir | Select-Object -First 10 FullName }
+
+          Write-Host "== i. a fresh install of $Rel from the paste line"
+          if ($env:KEY2) {
+            $script:Key = $env:KEY2
+            try { Invoke-RestMethod "$Base/w/$($script:Key)" | Invoke-Expression; Ok "paste line finished ($(El))" } catch { Bad "fresh install failed: $_" }
+            if (WaitFor 300 { (Test-Path (Join-Path $K 'state.json')) -and ((& $B shim-version 2>$null) -match 'bella-shim') -and ((Lv) -eq $RelV) -and (Live) }) { Ok "fresh install on the keeper layout, running $RelV ($(El))" } else { Bad 'fresh install not on keeper layout'; Diag }
+            if (WaitFor 400 { Has 'passed probation' }) { Ok "fresh install passed probation ($(El))" } else { Bad 'fresh: no probation pass'; Diag }
+            Gate i (((On) -eq 'current') -and (Has 'passed probation') -and (Live)) "fresh $RelV"
+          # v5 RELEASE GATE lines on Windows (same checks as ci/panel.sh). Dot-sourced by ci/gate.ps1 on the FRESH install of REL. Test licence + made-up data.
+          # p panel actions < 2 s | a Vera/Bruce switch (box1 test copies) <= 15 s | f feed off = 0, on = only checked records | c cut: 0 connections 180 s
+          # through one restart, reconnect healthy | d delete -> only the Reinstall Bella files -> the .cmd reinstalls -> rules back; licence off/on
+          function Ms { [int64]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) }
+          function PV($k) { try { (Get-Content (Join-Path $Dir 'status.json') -Raw | ConvertFrom-Json).$k } catch { $null } }
+          function Panel($m, $p, $b) { $h = @{ 'X-Bella-Token' = (PV 'token') }; $u = "http://127.0.0.1:$(PV 'port')$p"
+            try { if ($b) { Invoke-RestMethod -Method $m -Uri $u -Headers $h -ContentType 'application/json' -Body $b -TimeoutSec 15 } else { Invoke-RestMethod -Method $m -Uri $u -Headers $h -TimeoutSec 15 } } catch { $null } }
+          function Eng { try { Get-Content (Join-Path $Dir 'run\engine.json') -Raw | ConvertFrom-Json } catch { $null } }
+          function EPid { $e = Eng; if ($e) { $e.pid } else { 0 } }
+          function Alive($p) { if (-not $p) { return $false }; [bool](Get-Process -Id $p -ErrorAction SilentlyContinue) }
+          function Py { $e = Eng; $e -and $e.py -eq $true }
+          function NetC { $ids = @(AnyBella | ForEach-Object { $_.Id }); if (-not $ids.Count) { return 0 }
+            @(Get-NetTCPConnection -OwningProcess $ids -ErrorAction SilentlyContinue | Where-Object { $_.State -ne 'Listen' -and $_.State -ne 'Bound' -and @('127.0.0.1', '::1', '0.0.0.0', '::') -notcontains $_.RemoteAddress }).Count }
+          function NetShow { $ids = @(AnyBella | ForEach-Object { $_.Id }); if ($ids.Count) { Get-NetTCPConnection -OwningProcess $ids -ErrorAction SilentlyContinue | Where-Object { $_.State -ne 'Listen' } | Select-Object -First 8 LocalAddress, LocalPort, RemoteAddress, RemotePort, State, OwningProcess | Format-Table | Out-String | Write-Host } }
+          function Ag($n) { $a = Panel GET '/api/agents?fresh=1'; if ($a -and $a.agents) { $a.agents.$n.state } else { '' } }
+          $script:GateP = $true; $script:GateA = $true; $script:GateF = $true; $script:GateC = $true; $script:GateD = $true
+          function Timed($name, [scriptblock]$cond, $tq, $lim = 2000) { while ($true) { if (& $cond) { $t = (Ms) - $tq; break }; if (((Ms) - $tq) -gt 10000) { $t = 99999; break }; Start-Sleep -Milliseconds 100 }
+            Write-Host "MEASURED panel ${name}: $t ms"; if ($t -le $lim) { Ok "$name confirmed in $t ms" } else { Bad "$name took $t ms (limit $lim)"; $script:GateP = $false } }
+
+          Write-Host '== v5 panel. her window, on the fresh install'
+          if (WaitFor 400 { Py }) { Ok "privacy filter ready ($(El))" } else { Bad 'privacy filter not ready'; Diag }
+          $r = Panel GET '/api/state'; if ($r -and $r.cut -eq $false) { Ok 'panel state answers (with his token)' } else { Bad "panel state: $r"; $script:GateP = $false }
+          $code = & curl.exe -s -o NUL -w '%{http_code}' "http://127.0.0.1:$(PV 'port')/api/state"; if ($code -eq '401') { Ok 'panel refuses without his token (401)' } else { Bad "panel without token: $code"; $script:GateP = $false }
+          $code = & curl.exe -s -o NUL -w '%{http_code}' -H 'Host: evil.example' -H "X-Bella-Token: $(PV 'token')" "http://127.0.0.1:$(PV 'port')/api/state"; if ($code -eq '403') { Ok 'panel refuses another host name (403)' } else { Bad "host check: $code"; $script:GateP = $false }
+          $tq = Ms; Panel POST '/api/pause' '{}' | Out-Null; Timed 'pause' { Test-Path (Join-Path $Dir 'data\PAUSED') } $tq
+          $tq = Ms; Panel POST '/api/resume' '{}' | Out-Null; Timed 'resume' { -not (Test-Path (Join-Path $Dir 'data\PAUSED')) } $tq
+          $E1 = EPid; $tq = Ms; Panel POST '/api/off' '{}' | Out-Null; Timed 'turn off' { (-not (Alive $E1)) -and (Test-Path (Join-Path $Dir 'BELLA_OFF')) -and ((Panel GET '/api/state').off -eq $true) } $tq
+          Start-Sleep 5; $e = EPid; if ((Alive $e) -and $e -ne $E1) { Bad 'engine came back while off'; $script:GateP = $false } else { Ok 'stays off (no engine) 5 s later' }
+          $tq = Ms; $r = Panel POST '/api/on' '{}'; Timed 'turn on (window)' { $r.state -eq 'starting' -and -not (Test-Path (Join-Path $Dir 'BELLA_OFF')) } $tq
+          $t1 = Ms; if (WaitFor 150 { $e = EPid; (Alive $e) -and $e -ne $E1 -and (Py) }) { Write-Host "MEASURED turn on: engine running with privacy filter $([int](((Ms) - $t1) / 1000)) s after Turn on" } else { Bad 'engine not back after Turn on'; $script:GateP = $false; Diag }
+          Panel POST '/api/off' '{}' | Out-Null; Start-Sleep 2; $tq = Ms; & $B open *> $null; Timed 'turn on (Bella icon)' { -not (Test-Path (Join-Path $Dir 'BELLA_OFF')) } $tq
+          if (WaitFor 150 { (Alive (EPid)) -and (Py) }) { Ok 'Bella icon turned her on again' } else { Bad 'icon did not turn her on'; $script:GateP = $false }
+
+          Write-Host '== v5 agents. Vera / Bruce switches (box1 TEST copies)'
+          if (WaitFor 45 { (Ag 'vera') -eq 'on' -and (Ag 'bruce') -eq 'on' }) { Ok 'panel shows Vera and Bruce on (real state reported by box1)' } else { Bad "agents not shown: $((Panel GET '/api/agents?fresh=1') | ConvertTo-Json -Compress -Depth 5)"; $script:GateA = $false }
+          foreach ($ag in @('vera', 'bruce')) {
+            $tq = Ms; $r = Panel POST '/api/agent' ("{`"agent`":`"$ag`",`"on`":false}"); if (-not ($r -and $r.ok)) { Bad "$ag off not sent"; $script:GateA = $false }
+            WaitFor 30 { (Ag $ag) -eq 'paused' } | Out-Null; $t = (Ms) - $tq; Write-Host "MEASURED agent switch $ag off: $t ms to show in the panel"; if ($t -le 15000) { Ok "$ag off shown in $t ms" } else { Bad "$ag off took $t ms"; $script:GateA = $false }
+            $tq = Ms; Panel POST '/api/agent' ("{`"agent`":`"$ag`",`"on`":true}") | Out-Null
+            WaitFor 30 { (Ag $ag) -eq 'on' } | Out-Null; $t = (Ms) - $tq; Write-Host "MEASURED agent switch $ag on: $t ms to show in the panel"; if ($t -le 15000) { Ok "$ag on shown in $t ms" } else { Bad "$ag on took $t ms"; $script:GateA = $false }
+          }
+          Gate a $script:GateA 'agent switch on box1 test agents, panel <= 15 s'
+
+          Write-Host '== v5 feed. masked learning feed (ships OFF)'
+          function FeedC($k) { $e = Eng; if ($e -and $e.feed) { $e.feed.$k } else { $null } }
+          function TF($k) { try { (Api GET '/v1/test-feed').$k } catch { $null } }
+          if ((Panel GET '/api/state').feed -eq $false) { Ok 'feed is OFF by default' } else { Bad 'feed not off by default'; $script:GateF = $false }
+          Api POST '/v1/test-chat' '{"text":"Can you check what time the clinic opens next week?"}' | Out-Null; Api POST '/v1/test-chat' '{"text":"Can you check what time the clinic opens next week?"}' | Out-Null; Start-Sleep 45
+          $spool = Join-Path $Dir 'feed\spool.jsonl'
+          if ((FeedC 'recorded') -eq 0 -and (FeedC 'sent') -eq 0 -and -not ((Test-Path $spool) -and (Get-Item $spool).Length -gt 0) -and (TF 'inbox_records') -eq 0) { Ok 'feed OFF: 0 recorded, 0 sent, box1 holds 0 records (after 2 chats)' } else { Bad "feed OFF sent something: rec=$(FeedC 'recorded') sent=$(FeedC 'sent') box1=$(TF 'inbox_records')"; $script:GateF = $false }
+          $tq = Ms; $r = Panel POST '/api/feed' '{"on":true}'; Timed 'feed switch on' { $r.feed -eq $true } $tq
+          Api POST '/v1/test-chat' '{"text":"Can you check what time the clinic opens next week?"}' | Out-Null
+          if (WaitFor 150 { (FeedC 'sent') -ge 1 -and (FeedC 'dropped') -ge 1 }) { Ok "feed ON: $(FeedC 'sent') checked record(s) sent sealed to box1, $(FeedC 'dropped') dropped by check 2 (the planted one)" } else { Bad "feed ON: rec=$(FeedC 'recorded') sent=$(FeedC 'sent') dropped=$(FeedC 'dropped') held=$(FeedC 'held')"; $script:GateF = $false; Get-Content (Join-Path $Dir 'engine.log') -Tail 5 }
+          if (WaitFor 30 { (TF 'inbox_records') -eq (FeedC 'sent') }) { Ok "box1 holds exactly the $(TF 'inbox_records') checked record(s) (the planted one never left this computer)" } else { Bad "box1 has $(TF 'inbox_records'), engine sent $(FeedC 'sent')"; $script:GateF = $false }
+          if (Select-String -Path (Join-Path $Dir 'engine.log'), (Join-Path $Dir 'bella.log') -Pattern 'Thornbury|0412 555' -Quiet) { Bad 'planted detail in a log'; $script:GateF = $false } else { Ok 'planted detail not in any log' }
+          $S1 = FeedC 'sent'; $B1 = TF 'inbox_records'; $tq = Ms; $r = Panel POST '/api/feed' '{"on":false}'; Timed 'feed switch off' { $r.feed -eq $false } $tq
+          Api POST '/v1/test-chat' '{"text":"Can you check what time the clinic opens next week?"}' | Out-Null; Start-Sleep 40
+          if ((FeedC 'sent') -eq $S1 -and (TF 'inbox_records') -eq $B1 -and -not ((Test-Path $spool) -and (Get-Item $spool).Length -gt 0)) { Ok 'feed OFF again: nothing more recorded or sent' } else { Bad "feed OFF again sent: $(FeedC 'sent') vs $S1"; $script:GateF = $false }
+          Gate f $script:GateF "off=0 sent; on=only check-2-passed records ($S1) reached box1; planted dropped"
+
+          Write-Host '== v5 cut. cut off from the internet'
+          $E1 = EPid; $tq = Ms; $r = Panel POST '/api/cut' '{}'; Timed 'cut off' { (-not (Alive $E1)) -and (Test-Path (Join-Path $Dir 'NET_CUT')) -and ((Panel GET '/api/state').cut -eq $true) } $tq
+          $cutAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss'); Start-Sleep 2; $N = 0; $maxN = 0; $restarted = $false; $T = Get-Date
+          while (((Get-Date) - $T).TotalSeconds -lt 180) {
+            $nc = NetC; $N += $nc; if ($nc -gt $maxN) { $maxN = $c; NetShow }
+            if (-not $restarted -and ((Get-Date) - $T).TotalSeconds -ge 60) {   # a restart (power cut): every Bella process ended, then the login start (Run key) brings her back
+              AnyBella | Stop-Process -Force -ErrorAction SilentlyContinue; $restarted = $true; Write-Host "restart: all Bella processes ended at $([int]((Get-Date) - $T).TotalSeconds)s"
+              Start-Sleep 2; $run = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).Bella; Write-Host "login item: $run"
+              & $B start --auto *> $null
+              if (WaitFor 45 { (PV 'state') -eq 'cut' -and (& $B status --json 2>$null | Out-String) -match '"live":\s*true' }) { Ok 'after the restart she came back still cut off (window up, no engine)' } else { Bad "not back in cut state after restart: $(PV 'state')"; $script:GateC = $false }
+            }
+            Start-Sleep 5
+          }
+          Write-Host "MEASURED cut: non-loopback TCP connections seen from Bella processes over 180 s (sampled every 5 s, one restart): $N"
+          if ($N -eq 0) { Ok '0 TCP connections from any Bella process for 180 s, through one restart' } else { Bad "$N TCP connection(s) while cut"; $script:GateC = $false }
+          if (Alive (EPid)) { Bad 'an engine is running while cut'; $script:GateC = $false } else { Ok 'no engine while cut' }
+          $seen = (@(Api GET '/v1/test-installs') | ForEach-Object { @($_.last_seen, $_.keeper_seen) } | Where-Object { $_ } | Sort-Object | Select-Object -Last 1)
+          if ([string]::CompareOrdinal([string]$seen, $cutAt) -lt 0) { Ok "Vantage's server saw no call from this install since the cut (last $seen, cut $cutAt)" } else { Bad "server saw a call at $seen after the cut $cutAt"; $script:GateC = $false }
+          $tq = Ms; $r = Panel POST '/api/reconnect' '{}'; Timed 'reconnect' { -not (Test-Path (Join-Path $Dir 'NET_CUT')) -and $r.ok } $tq
+          $t1 = Ms; if (WaitFor 180 { (Alive (EPid)) -and (Py) -and (PV 'state') -eq 'running' }) { Write-Host "MEASURED reconnect: running and healthy $([int](((Ms) - $t1) / 1000)) s after Reconnect" } else { Bad 'not healthy after Reconnect'; $script:GateC = $false; Diag }
+          if (WaitFor 60 { $k = (@(Api GET '/v1/test-installs') | ForEach-Object { $_.keeper_seen } | Where-Object { $_ } | Sort-Object | Select-Object -Last 1); [string]::CompareOrdinal([string]$k, $cutAt) -gt 0 }) { Ok 'keeper checks in again after Reconnect' } else { Bad 'keeper silent after Reconnect'; $script:GateC = $false }
+          Gate c $script:GateC '2 s cut, 0 connections 180 s + restart, reconnect healthy'
+          Gate p $script:GateP 'every panel action under 2 s'
+
+          Write-Host '== v5 delete. Delete Bella, then the Desktop file reinstalls her with her rules back'
+          $Desk = [Environment]::GetFolderPath('Desktop'); $lineWant = "irm $Base/w/$($script:Key) | iex"
+          Add-Content -Path (Join-Path $Dir 'data\house-rules.md') -Value '- Always sign off with Warm regards (from chat, 2026-12-29)'; Add-Content -Path (Join-Path $Dir 'data\voice-gmail.md') -Value 'He writes short, friendly replies.'; Remove-Item -Force (Join-Path $Dir 'data\AUTO_DRAFT_OFF') -ErrorAction SilentlyContinue
+          $dprev = Panel GET '/api/delete'; if ($dprev -and $dprev.reinstall -eq $lineWant) { Ok 'Delete shows what it removes and the reinstall line first' } else { Bad "delete preview: $($dprev.reinstall)"; $script:GateD = $false }
+          try { Invoke-RestMethod -Method POST -Uri "http://127.0.0.1:$(PV 'port')/api/delete" -Headers @{ 'X-Bella-Token' = (PV 'token') } -ContentType 'application/json' -Body '{"confirm":"delete please"}' | Out-Null; Bad 'delete accepted without DELETE'; $script:GateD = $false } catch { Ok 'Delete refused without DELETE typed' }
+          Remove-Item -Force (Join-Path $Desk 'Reinstall Bella.txt'), (Join-Path $Desk 'Reinstall Bella.cmd'), (Join-Path $env:TEMP 'bella-delete.log') -ErrorAction SilentlyContinue
+          $tq = Ms; Panel POST '/api/delete' '{"confirm":"DELETE"}' | Out-Null
+          WaitFor 300 { -not (Test-Path $Dir) -and -not (AnyBella) -and (Test-Path (Join-Path $Desk 'Reinstall Bella.cmd')) } | Out-Null; $DT = [int](((Ms) - $tq) / 1000); Write-Host "MEASURED delete: $DT s from DELETE to nothing of Bella left (final backup included)"
+          $left = @(); if (Test-Path $Dir) { $left += 'folder' }; if (AnyBella) { $left += 'processes' }
+          if ((Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).Bella) { $left += 'login-item' }
+          schtasks /Query /TN 'Bella keepalive' *> $null; if ($LASTEXITCODE -eq 0) { $left += 'keepalive-task' }
+          foreach ($lnk in @((Join-Path ([Environment]::GetFolderPath('Programs')) 'Bella.lnk'), (Join-Path $Desk 'Bella.lnk'))) { if (Test-Path $lnk) { $left += "icon $lnk" } }
+          if (-not $left.Count) { Ok 'nothing of Bella left (folder, processes, login item, keepalive task, icons)' } else { Bad "left behind: $($left -join ', ')"; $script:GateD = $false; Get-Content (Join-Path $env:TEMP 'bella-delete.log') -ErrorAction SilentlyContinue; Get-Content (Join-Path $Dir 'bella.log') -Tail 8 -ErrorAction SilentlyContinue }
+          Get-ChildItem $Desk -Filter '*Bella*' | ForEach-Object { Write-Host "desktop: $($_.Name)" }
+          $txt = Get-Content (Join-Path $Desk 'Reinstall Bella.txt') -Raw -ErrorAction SilentlyContinue; $cmdf = Get-Content (Join-Path $Desk 'Reinstall Bella.cmd') -Raw -ErrorAction SilentlyContinue
+          if ($txt -and $txt.Contains($lineWant) -and $cmdf -and $cmdf.Contains($lineWant)) { Ok 'Desktop has Reinstall Bella.txt (two plain steps + the line) and Reinstall Bella.cmd' } else { Bad 'Desktop files wrong'; $script:GateD = $false }
+          if ((Api GET '/v1/test-faults' | Out-String) -match 'deleted-by-him[^\n]*final backup sent') { Ok 'the final masked backup was sent before the removal (reported to Vantage)' } else { Bad 'no final backup reported'; $script:GateD = $false }
+          try { if ((Api POST '/v1/check' '{"install_id":"","target":"x","status":"gate"}').active -eq $true) { Ok 'his licence stayed on' } else { Bad 'licence not active'; $script:GateD = $false } } catch { Bad "licence check failed after delete: $_"; $script:GateD = $false }
+          $tq = Ms; $null | cmd /c "`"$(Join-Path $Desk 'Reinstall Bella.cmd')`"" *> $null
+          if (WaitFor 300 { Live }) { Ok "the Desktop .cmd reinstalled her ($([int](((Ms) - $tq) / 1000)) s)" } else { Bad 'reinstall from the Desktop file failed'; $script:GateD = $false; Diag }
+          $rules = Join-Path $Dir 'data\house-rules.md'; $voice = Join-Path $Dir 'data\voice-gmail.md'
+          WaitFor 300 { (Test-Path (Join-Path $Dir 'data\.restored')) -and (Select-String -Path $rules -Pattern 'Warm regards' -Quiet -ErrorAction SilentlyContinue) -and (Select-String -Path $voice -Pattern 'short, friendly' -Quiet -ErrorAction SilentlyContinue) -and -not (Test-Path (Join-Path $Dir 'data\AUTO_DRAFT_OFF')) } | Out-Null
+          $RT = [int](((Ms) - $tq) / 1000); Write-Host "MEASURED delete -> reinstall -> restored: $RT s from running the Desktop file to rules/voice/settings back; delete itself $DT s"
+          if ((Test-Path (Join-Path $Dir 'data\.restored')) -and (Select-String -Path $rules -Pattern 'Warm regards' -Quiet -ErrorAction SilentlyContinue) -and (Select-String -Path $voice -Pattern 'short, friendly' -Quiet -ErrorAction SilentlyContinue) -and -not (Test-Path (Join-Path $Dir 'data\AUTO_DRAFT_OFF'))) { Ok 'her rule, voice note and drafting setting came back from the backup' } else { Bad 'restore incomplete'; $script:GateD = $false; Get-Content (Join-Path $Dir 'engine.log') -Tail 5 -ErrorAction SilentlyContinue }
+          Api POST '/v1/test-off' '{}' | Out-Null; if (WaitFor 240 { -not (Live) -and -not (AnyBella) }) { Ok 'licence off from Vantage: she stopped' } else { Bad 'not stopped on licence off'; $script:GateD = $false }
+          $code = & curl.exe -s -o NUL -w '%{http_code}' "$Base/w/$($script:Key)"; if ($code -eq '403') { Ok 'install line refused while the licence is off' } else { Bad "install line answered $code"; $script:GateD = $false }
+          try { if ((Api POST '/v1/test-on' '{}').active -eq $true) { Ok 'licence back on' } else { Bad 'licence not back on'; $script:GateD = $false } } catch { Bad "test-on failed: $_"; $script:GateD = $false }
+          $tq = Ms; $null | cmd /c "`"$(Join-Path $Desk 'Reinstall Bella.cmd')`"" *> $null
+          if (WaitFor 300 { Live }) { Ok "reinstall works again after the licence is back on ($([int](((Ms) - $tq) / 1000)) s)" } else { Bad 'reinstall after licence on failed'; $script:GateD = $false }
+          if (Select-String -Path $rules -Pattern 'Warm regards' -Quiet -ErrorAction SilentlyContinue) { Ok 'her rules are still there' } else { Bad 'rules lost'; $script:GateD = $false }
+          Gate d $script:GateD "delete ${DT}s, reinstall+restore ${RT}s, licence off/on"
+          Remove-Item -Force (Join-Path $Desk 'Reinstall Bella.txt'), (Join-Path $Desk 'Reinstall Bella.cmd') -ErrorAction SilentlyContinue
+          # v6 RELEASE GATE lines on Windows (same checks as ci/v6.sh). Dot-sourced by ci/gate.ps1 on the FRESH install of REL after ci/panel.ps1. Test licence + made-up mail.
+          # s sleep: every Bella process suspended (NtSuspendProcess), wall clock runs on: 120 emails over 5 days, 3 during a 20 min freeze, nothing twice
+          # n priority: engine + children BELOW_NORMAL (read back), launcher + keeper idle near 0 %, 30-email burst CPU and time at low vs normal priority
+          # w Doctor stale rule on this licence (the per-type fault lines run on KEY in gate.ps1)
+          $script:S_OK = $true; $script:N_OK = $true
+          if (-not ('BellaFreeze' -as [type])) { Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class BellaFreeze { [DllImport("ntdll.dll")] static extern int NtSuspendProcess(IntPtr h); [DllImport("ntdll.dll")] static extern int NtResumeProcess(IntPtr h); [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(int a, bool i, int pid); [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h); public static int Stop(int pid) { IntPtr h = OpenProcess(0x0800, false, pid); if (h == IntPtr.Zero) return -1; int r = NtSuspendProcess(h); CloseHandle(h); return r; } public static int Go(int pid) { IntPtr h = OpenProcess(0x0800, false, pid); if (h == IntPtr.Zero) return -1; int r = NtResumeProcess(h); CloseHandle(h); return r; } }' }   # no here-string: this file is inlined indented into the workflow
+          $Run = Join-Path $Dir 'run'; $Inbox = Join-Path $Run 'synthetic-inbox.jsonl'; $DraftsF = Join-Path $Run 'synthetic-drafts.json'
+          function NowMs { [int64]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) }
+          function Inj($id, $at, $subj) { Add-Content -Path $Inbox -Encoding ASCII -Value ("{`"id`":`"$id`",`"at`":$at,`"subject`":`"$subj`"}") }
+          function Ids($p, $n) { 1..$n | ForEach-Object { "$p$_" } }
+          function DJ { try { Get-Content $DraftsF -Raw | ConvertFrom-Json } catch { $null } }
+          function Drafted($ids) { $d = DJ; if (-not $d -or -not $d.by) { return 0 }; @($ids | Where-Object { $d.by.$_ -ge 1 }).Count }
+          function Doubled($ids) { $d = DJ; if (-not $d -or -not $d.by) { return 0 }; @($ids | Where-Object { $d.by.$_ -gt 1 }).Count }
+          function Frz { foreach ($p in @(AnyBella)) { [void][BellaFreeze]::Stop($p.Id) } }
+          function Thaw { foreach ($p in @(AnyBella)) { [void][BellaFreeze]::Go($p.Id) } }
+          function Kids($p) { @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$p" -ErrorAction SilentlyContinue | ForEach-Object { $_.ProcessId }) }
+          function CpuMs($p) { try { [int64](Get-Process -Id $p -ErrorAction Stop).TotalProcessorTime.TotalMilliseconds } catch { 0 } }
+          function TreeCpu($p) { $s = CpuMs $p; foreach ($c in (Kids $p)) { $s += CpuMs $c }; $s }
+          function Prio($p) { try { [string](Get-Process -Id $p -ErrorAction Stop).PriorityClass } catch { '' } }
+          function SetPrio($cls) { $e = EPid; foreach ($p in @($e) + @(Kids $e)) { try { (Get-Process -Id $p).PriorityClass = $cls } catch {} } }
+          function HB { Get-Content (Join-Path $Dir 'data\heartbeat') -Raw -ErrorAction SilentlyContinue }
+          function Quiet { $h0 = HB; Start-Sleep 8; (HB) -eq $h0 }
+          function SetLast($days) { $f = Join-Path $Dir 'data\state.json'; $t = Get-Content $f -Raw; $v = (Get-Date).ToUniversalTime().AddDays(-$days).ToString('yyyy-MM-ddTHH:mm:ss.000Z')
+            if ($t -match '"lastOkPoll":"[^"]*"') { $t = $t -replace '"lastOkPoll":"[^"]*"', "`"lastOkPoll`":`"$v`"" } else { $t = $t -replace '"gmail":\{', "`"gmail`":{`"lastOkPoll`":`"$v`"," }
+            [IO.File]::WriteAllText("$f.t", $t); Move-Item -Force "$f.t" $f; $v }
+          function LastSeen { try { (@(Api GET '/v1/test-installs') | ForEach-Object { $_.last_seen } | Sort-Object | Select-Object -Last 1) } catch { '' } }
+          function AgentLog { Get-Content (Join-Path $Dir 'data\agent.log') -Raw -ErrorAction SilentlyContinue }
+          function TxtHas($f, $pat) { $t = Get-Content $f -Raw -ErrorAction SilentlyContinue; [bool]($t -and $t.Contains($pat)) }
+          function Lpid { $p = AnyBella | Where-Object { $_.Path -like "$Dir\launcher\*" } | Select-Object -First 1; if ($p) { $p.Id } else { 0 } }
+          function Kpid { $p = AnyBella | Where-Object { $_.Path -like "$K\current\*keeper*" } | Select-Object -First 1; if ($p) { $p.Id } else { 0 } }
+
+          Write-Host '== v6 sleep. nothing missed or doubled because the computer slept'
+          Remove-Item $Inbox -Force -ErrorAction SilentlyContinue
+          if (-not (WaitFor 120 { (Py) -and (Test-Path (Join-Path $Dir 'data\heartbeat')) })) { Bad 'engine not ready for the sleep test'; Diag }
+          $E0 = EPid; $T = NowMs
+          $Pre = Ids 'pre' 4; 1..4 | ForEach-Object { Inj "pre$_" ($T - $_ * 60000) "Before the sleep $_" }
+          if (WaitFor 90 { (Drafted $Pre) -eq 4 }) { Ok "4 emails drafted before the sleep ($(El))" } else { Bad "pre-sleep emails not drafted ($(Drafted $Pre)/4)"; $script:S_OK = $false; AgentLog | Select-Object -Last 1 }
+
+          Write-Host '-- (a) 120 emails over 5 days while she was frozen, her last good poll 5 days ago'
+          New-Item -ItemType File -Force (Join-Path $Dir 'data\PAUSED') | Out-Null; [void](WaitFor 40 { Quiet }); Frz; $FZ = Get-Date
+          Write-Host "frozen: $(@(AnyBella).Count) Bella processes suspended"
+          Remove-Item (Join-Path $Dir 'data\PAUSED') -Force; Write-Host "last good poll set to $(SetLast 5)"
+          $T = NowMs; $A = Ids 'old' 120
+          $lines = 1..120 | ForEach-Object { "{`"id`":`"old$_`",`"at`":$($T - 5 * 86400000 + $_ * 3600000 - 1800000),`"subject`":`"Sent while she slept $_`"}" }; Add-Content -Path $Inbox -Encoding ASCII -Value $lines
+          Start-Sleep 160; Thaw; $TH = NowMs; Write-Host "thawed after $(Secs $FZ) s frozen"
+          [void](WaitFor 900 { (Drafted $A) -eq 120 }); $AT = [int](((NowMs) - $TH) / 1000); $NA = Drafted $A
+          Write-Host "MEASURED catch-up: $NA of 120 emails (dated over 5 days) drafted $AT s after waking"
+          if ($NA -eq 120) { Ok 'all 120 drafted after the freeze' } else { Bad "only $NA of 120 drafted"; $script:S_OK = $false; Get-Content (Join-Path $Dir 'data\agent.log') -Tail 8 }
+          $tk = @((DJ).ticks); $MX = 0; for ($i = 1; $i -lt $tk.Count; $i++) { $MX = [Math]::Max($MX, $tk[$i] - $tk[$i - 1]) }
+          Write-Host "MEASURED most drafts between two polls: $MX (limit 6 per tick)"
+          if ($MX -le 6) { Ok "work per tick stayed bounded ($MX)" } else { Bad "a tick did $MX drafts"; $script:S_OK = $false }
+          if (TxtHas (Join-Path $Dir 'data\agent.log') 'carried to the next poll') { Ok 'the rest was carried to the next poll (agent.log)' } else { Bad 'no carry-over logged'; $script:S_OK = $false }
+          if (TxtHas (Join-Path $Dir 'data\agent.log') 'woke (') { Ok 'Bella saw the wake and polled at once' } else { Bad 'no wake line in agent.log'; $script:S_OK = $false }
+          if (TxtHas (Join-Path $Dir 'engine.log') 'woke: timer') { Ok 'engine saw the wake (refreshed sign-in, then poll)' } else { Bad 'no wake line in engine.log'; $script:S_OK = $false }
+          if (TxtHas (Join-Path $Dir 'bella.log') 'woke:') { Ok 'launcher saw the wake' } else { Bad 'no wake line in bella.log'; $script:S_OK = $false }
+          if (Has 'woke') { Ok 'keeper saw the wake (probation and heartbeat clocks moved on)' } else { Bad 'no wake line in keeper events'; $script:S_OK = $false }
+
+          Write-Host '-- (b) 3 emails during a 20 minute sleep'
+          New-Item -ItemType File -Force (Join-Path $Dir 'data\PAUSED') | Out-Null; [void](WaitFor 40 { Quiet }); Frz; $FZ = Get-Date; Remove-Item (Join-Path $Dir 'data\PAUSED') -Force
+          $T = NowMs; $B3 = Ids 'nap' 3; 1..3 | ForEach-Object { Inj "nap$_" ($T + $_ * 1000) "During the nap $_" }
+          Start-Sleep 1200; Thaw; $TH = NowMs; $TS = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss')
+          [void](WaitFor 150 { (Drafted $B3) -eq 3 }); $BT = [int](((NowMs) - $TH) / 1000)
+          Write-Host "MEASURED nap: 3 emails sent during a $((Secs $FZ) - $BT) s freeze drafted $BT s after waking"
+          if ((Drafted $B3) -eq 3 -and $BT -le 120) { Ok "3 nap emails drafted within 2 min of waking ($BT s)" } else { Bad "nap emails: $(Drafted $B3)/3 in $BT s"; $script:S_OK = $false }
+          if (WaitFor 60 { [string](LastSeen) -gt $TS }) { Ok "licence check-in sent at once after waking ($([int](((NowMs) - $TH) / 1000)) s)" } else { Bad 'no check-in within 60 s of waking'; $script:S_OK = $false }
+          if (TxtHas (Join-Path $Dir 'bella.log') 'checked in after waking') { Ok 'launcher logged its wake check-in' } else { Bad 'no wake check-in line'; $script:S_OK = $false }
+
+          Write-Host '-- (c) nothing done twice'
+          $D2 = Doubled (@($Pre) + @($A) + @($B3)); Write-Host "MEASURED doubles: $D2 emails with more than one draft (of 127)"
+          if ($D2 -eq 0) { Ok 'no email drafted twice; the 4 before the sleep still have 1 draft each' } else { Bad "$D2 emails drafted twice"; $script:S_OK = $false }
+          if ((EPid) -eq $E0) { Ok 'same engine all the way through (no restart caused by the sleeps)' } else { Bad "engine restarted during the sleep test ($E0 -> $(EPid))"; $script:S_OK = $false }
+          if (Live) { Ok 'running after both sleeps' } else { Bad 'not running after the sleeps'; $script:S_OK = $false; Diag }
+          Gate 's' $script:S_OK "120 over 5 days in ${AT}s, nap 3 in ${BT}s, doubles $D2"
+
+          Write-Host '== v6 priority. she runs at low priority'
+          $E = EPid; $EN = Prio $E; Write-Host "MEASURED engine priority: $EN"
+          if ($EN -eq 'BelowNormal') { Ok 'engine runs at BELOW_NORMAL (read back from Windows)' } else { Bad "engine priority is '$EN'"; $script:N_OK = $false }
+          $KN = @(Kids $E | ForEach-Object { Prio $_ }); Write-Host "MEASURED engine children priority: $($KN -join ' ')"
+          if (-not $KN.Count) { Ok 'engine has no child processes running now' } elseif (-not @($KN | Where-Object { $_ -ne 'BelowNormal' }).Count) { Ok "every engine child at BELOW_NORMAL ($($KN.Count) children)" } else { Bad "a child is not BELOW_NORMAL: $($KN -join ' ')"; $script:N_OK = $false }
+          $LP = Lpid; $KP = Kpid; Write-Host "launcher pid $LP $(Prio $LP), keeper pid $KP $(Prio $KP)"
+          if (-not $LP -or -not $KP) { Bad "launcher or keeper process not found ($LP/$KP)"; $script:N_OK = $false }
+          Start-Sleep 20; $l0 = CpuMs $LP; $k0 = CpuMs $KP; $w0 = NowMs; Start-Sleep 60; $l1 = CpuMs $LP; $k1 = CpuMs $KP; $w = (NowMs) - $w0
+          $LPC = [Math]::Round(100 * ($l1 - $l0) / $w, 2); $KPC = [Math]::Round(100 * ($k1 - $k0) / $w, 2)
+          Write-Host "MEASURED idle CPU over 60 s: launcher $LPC %, keeper $KPC % of one core"
+          if ($LPC -lt 1 -and $KPC -lt 1) { Ok "launcher and keeper idle near 0 % ($LPC %, $KPC %)" } else { Bad "idle CPU launcher $LPC %, keeper $KPC %"; $script:N_OK = $false }
+          function Burst($tag) { $T = NowMs; $B = Ids $tag 30; $E = EPid; $c0 = TreeCpu $E; $t0 = NowMs
+            $lines = 1..30 | ForEach-Object { "{`"id`":`"$tag$_`",`"at`":$($T + $_),`"subject`":`"Burst $tag $_`"}" }; Add-Content -Path $Inbox -Encoding ASCII -Value $lines
+            if ($tag -eq 'lo') { Start-Sleep 3; $p0 = Ms; Panel POST '/api/pause' '{}' | Out-Null; Timed 'pause during the burst' { Test-Path (Join-Path $Dir 'data\PAUSED') } $p0
+              $p0 = Ms; Panel POST '/api/resume' '{}' | Out-Null; Timed 'resume during the burst' { -not (Test-Path (Join-Path $Dir 'data\PAUSED')) } $p0 }
+            [void](WaitFor 600 { (Drafted $B) -eq 30 }); $w = (NowMs) - $t0; $c1 = TreeCpu $E
+            $script:BTIME = [int]($w / 1000); $script:BCPU = [Math]::Round(100 * ($c1 - $c0) / $w, 1); $script:BN = Drafted $B
+            Write-Host "MEASURED burst $tag ($(Prio $E)): $($script:BN) of 30 drafted in $($script:BTIME) s, engine + children CPU $($c1 - $c0) ms = $($script:BCPU) % of one core" }
+          SetPrio 'Normal'; $HT = $null
+          if ((Prio (EPid)) -eq 'Normal') { Burst 'hi'; $HT = $script:BTIME; $HC = $script:BCPU; SetPrio 'BelowNormal' } else { Write-Host 'normal-priority leg skipped: could not raise the engine to Normal' }
+          if ((Prio (EPid)) -ne 'BelowNormal') { Bad 'engine not back at BELOW_NORMAL'; $script:N_OK = $false }
+          Burst 'lo'; $LT = $script:BTIME; $LC = $script:BCPU
+          if ($script:BN -eq 30) { Ok "30-email burst drafted at low priority in $LT s" } else { Bad "low-priority burst: $($script:BN) of 30"; $script:N_OK = $false }
+          if ($LC -lt 25) { Ok "engine average CPU during the burst $LC % of one core (limit 25 %)" } else { Bad "burst CPU $LC % of one core"; $script:N_OK = $false }
+          if ($HT) { Write-Host "MEASURED draft time low vs normal priority: $LT s vs $HT s (CPU $LC % vs $HC %)"
+            if ($LT -le [int]($HT * 1.2) + 5) { Ok "low priority drafts within 20 % of normal ($LT s vs $HT s, 5 s = one poll of slack)" } else { Bad "low priority slower: $LT s vs $HT s"; $script:N_OK = $false } }
+          Gate 'n' $script:N_OK "BelowNormal, burst ${LT}s at ${LC}% (normal ${HT}s), idle launcher ${LPC}% keeper ${KPC}%"
+
+          Write-Host '== v6 Doctor stale rule on this licence (dry run of the Doctor watcher, nothing filed)'
+          function DW($h) { try { $d = Api GET "/v1/test-doctor?plus_h=$h"; [pscustomobject]@{ state = [string]$d.stale.state; status = [string]$d.stale.status; jobs = (@($d.jobs) -join ',') } } catch { [pscustomobject]@{ state = 'err'; status = "$_"; jobs = '' } } }
+          function Word { (DW 0).status }
+          $r = DW 0; Write-Host "now: $($r.state) $($r.status)"; if ($r.state -eq 'ok') { Ok "checked in recently: ok ($($r.status))" } else { Bad "fresh check-in reads $($r.state)"; $script:W_OK = $false }
+          $r = DW 73; Write-Host "+73 h, last word running: $($r.state) $($r.jobs)"; if ($r.state -eq 'missing' -and $r.jobs -match ':missing') { Ok "73 h of silence while running -> one 'missing' Doctor job" } else { Bad "running + 73 h reads $($r.state)"; $script:W_OK = $false }
+          Panel POST '/api/pause' '{}' | Out-Null; [void](WaitFor 75 { (Word) -like '*-paused' }); $r = DW 73; Write-Host "+73 h, paused: $($r.state) $($r.status)"
+          if ($r.state -eq 'quiet-on-purpose') { Ok "paused on purpose -> no alarm ($($r.status))" } else { Bad "paused reads $($r.state) $($r.status)"; $script:W_OK = $false }; Panel POST '/api/resume' '{}' | Out-Null
+          $E1 = EPid; Panel POST '/api/off' '{}' | Out-Null; [void](WaitFor 75 { (Word) -eq 'off' }); $r = DW 73; Write-Host "+73 h, turned off: $($r.state) $($r.status)"
+          if ($r.state -eq 'quiet-on-purpose') { Ok 'turned off on purpose -> no alarm' } else { Bad "off reads $($r.state) $($r.status)"; $script:W_OK = $false }
+          Panel POST '/api/on' '{}' | Out-Null; if (-not (WaitFor 150 { $e = EPid; (Alive $e) -and $e -ne $E1 -and (Py) })) { Bad 'not back on after off'; $script:W_OK = $false }
+          [void](WaitFor 75 { (Word) -like 'running*' })
+          Panel POST '/api/cut-notice' '{}' | Out-Null; [void](WaitFor 15 { (Word) -eq 'cut-asked' }); $r = DW 73; Write-Host "+73 h, asked to cut off: $($r.state) $($r.status)"
+          if ($r.state -eq 'quiet-on-purpose') { Ok 'Cut off pressed (Vantage told before the cut) -> no alarm' } else { Bad "cut-asked reads $($r.state) $($r.status)"; $script:W_OK = $false }
+          if (WaitFor 75 { (Word) -like 'running*' }) { Ok 'next check-in says running again' } else { Bad "status stuck at $(Word)" }
+          Gate 'w' $script:W_OK 'faults once per type + stale rule (ok / missing / paused / off / cut)'
+            Api POST '/v1/test-off' '{}' | Out-Null
+            if (WaitFor 240 { -not (Live) -and -not (AnyBella) }) { Ok 'fresh install stopped on licence off' } else { Bad 'fresh install still running' }
+            try { Invoke-RestMethod "$Base/uninstall.ps1" | Invoke-Expression } catch {}
+            if (-not (Test-Path $Dir)) { Ok 'uninstalled clean' } else { Bad 'uninstall left files' }
+            schtasks /Query /TN 'Bella keepalive' *> $null; if ($LASTEXITCODE -ne 0) { Ok 'keepalive task removed' } else { Bad 'keepalive task left' }
+          } else { Bad 'no KEY2 for the fresh-install check' }
+          Write-Host "RESULT pass=$script:Pass fail=$script:Fail total_time=$(El)"
+          if ($script:Fail -ne 0) { exit 1 } else { exit 0 }
+
+
